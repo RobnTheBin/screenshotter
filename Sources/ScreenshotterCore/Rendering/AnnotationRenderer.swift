@@ -283,18 +283,32 @@ public struct AnnotationRenderer: Sendable {
     }
 
     private func drawText(item: AnnotationItem, in context: CGContext) {
-        let trimmed = item.text
-        guard !trimmed.isEmpty else { return }
+        guard !item.text.isEmpty else { return }
 
-        let fontSize = max(12, item.fontSize)
-        let font = CTFontCreateWithName("SFProDisplay-Semibold" as CFString, fontSize, nil)
+        let fontSize = AnnotationTextLayout.clampedFontSize(item.fontSize)
+        let font = item.textFont
+        let lines = AnnotationTextLayout.lines(of: item.text)
+        let lineHeight = CGFloat(fontSize) * AnnotationTextLayout.lineHeightMultiplier
 
-        let lines = trimmed.components(separatedBy: .newlines)
-        let lineHeight = fontSize * 1.28
+        if let background = item.backgroundColor {
+            let rect = item.visualBounds()
+            let radius = AnnotationTextLayout.backgroundCornerRadius(fontSize: fontSize)
+            context.saveGState()
+            applySubtleShadow(in: context)
+            context.setFillColor(background.cgColor)
+            context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+            context.fillPath()
+            context.restoreGState()
+        } else {
+            applySubtleShadow(in: context)
+        }
 
-        applySubtleShadow(in: context)
+        // Center glyphs vertically within each line box.
+        let ascent = CTFontGetAscent(font)
+        let descent = CTFontGetDescent(font)
+        let baselineOffset = (lineHeight - (ascent + descent)) / 2 + ascent
 
-        for (index, lineText) in lines.enumerated() {
+        for (index, lineText) in lines.enumerated() where !lineText.isEmpty {
             let attributes: [CFString: Any] = [
                 kCTFontAttributeName: font,
                 kCTForegroundColorAttributeName: item.color.cgColor
@@ -304,7 +318,7 @@ public struct AnnotationRenderer: Sendable {
 
             let origin = CGPoint(
                 x: item.start.x,
-                y: item.start.y + fontSize + CGFloat(index) * lineHeight
+                y: item.start.y + baselineOffset + CGFloat(index) * lineHeight
             )
 
             context.saveGState()

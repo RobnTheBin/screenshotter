@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreText
 
 public enum AnnotationTool: String, CaseIterable, Identifiable, Codable, Sendable {
     case select
@@ -114,6 +115,185 @@ public struct AnnotationColor: Codable, Equatable, Hashable, Sendable {
     ]
 }
 
+public enum AnnotationFontWeight: String, CaseIterable, Identifiable, Codable, Sendable {
+    case regular
+    case medium
+    case semibold
+    case bold
+    case heavy
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .regular: return "Regular"
+        case .medium: return "Medium"
+        case .semibold: return "Semibold"
+        case .bold: return "Bold"
+        case .heavy: return "Heavy"
+        }
+    }
+
+    /// CoreText / AppKit weight trait value (matches `NSFont.Weight` raw values).
+    public var weightTrait: CGFloat {
+        switch self {
+        case .regular: return 0.0
+        case .medium: return 0.23
+        case .semibold: return 0.3
+        case .bold: return 0.4
+        case .heavy: return 0.56
+        }
+    }
+}
+
+public enum AnnotationFontFamily: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system
+    case rounded
+    case serif
+    case monospaced
+    case avenirNext
+    case helveticaNeue
+    case georgia
+    case futura
+    case americanTypewriter
+    case markerFelt
+    case noteworthy
+    case chalkboard
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .rounded: return "Rounded"
+        case .serif: return "Serif"
+        case .monospaced: return "Mono"
+        case .avenirNext: return "Avenir Next"
+        case .helveticaNeue: return "Helvetica"
+        case .georgia: return "Georgia"
+        case .futura: return "Futura"
+        case .americanTypewriter: return "Typewriter"
+        case .markerFelt: return "Marker Felt"
+        case .noteworthy: return "Noteworthy"
+        case .chalkboard: return "Chalkboard"
+        }
+    }
+
+    /// System UI font design (SF Pro variants), or nil for an installed font family.
+    var systemDesign: String? {
+        switch self {
+        case .system: return "NSCTFontUIFontDesignDefault"
+        case .rounded: return "NSCTFontUIFontDesignRounded"
+        case .serif: return "NSCTFontUIFontDesignSerif"
+        case .monospaced: return "NSCTFontUIFontDesignMonospaced"
+        default: return nil
+        }
+    }
+
+    var familyName: String? {
+        switch self {
+        case .avenirNext: return "Avenir Next"
+        case .helveticaNeue: return "Helvetica Neue"
+        case .georgia: return "Georgia"
+        case .futura: return "Futura"
+        case .americanTypewriter: return "American Typewriter"
+        case .markerFelt: return "Marker Felt"
+        case .noteworthy: return "Noteworthy"
+        case .chalkboard: return "Chalkboard SE"
+        default: return nil
+        }
+    }
+}
+
+/// Shared text metrics so the overlay, hit-testing, and the final render agree on text geometry.
+public enum AnnotationTextLayout {
+    public static let lineHeightMultiplier: CGFloat = 1.28
+    public static let minFontSize: Double = 6
+    public static let maxFontSize: Double = 400
+    /// Extra space between the text's visual bounds and its selection outline / resize handles.
+    public static let selectionInset: CGFloat = 4
+
+    public static func clampedFontSize(_ size: Double) -> Double {
+        min(maxFontSize, max(minFontSize, size))
+    }
+
+    /// Resolves the exact font used for rendering, measuring and the inline editor (CTFont is toll-free
+    /// bridged to NSFont). Families without a true italic get a synthetic slant.
+    public static func font(
+        size: Double,
+        weight: AnnotationFontWeight,
+        family: AnnotationFontFamily = .system,
+        italic: Bool = false
+    ) -> CTFont {
+        let pointSize = CGFloat(clampedFontSize(size))
+        var traits: [CFString: Any] = [kCTFontWeightTrait: weight.weightTrait]
+        if italic {
+            traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitItalic.rawValue
+        }
+
+        let descriptor: CTFontDescriptor
+        if let design = family.systemDesign {
+            traits["NSCTFontUIFontDesignTrait" as CFString] = design
+            let base = CTFontCreateUIFontForLanguage(.system, pointSize, nil)
+                ?? CTFontCreateWithName("Helvetica" as CFString, pointSize, nil)
+            descriptor = CTFontDescriptorCreateCopyWithAttributes(
+                CTFontCopyFontDescriptor(base),
+                [kCTFontTraitsAttribute: traits] as CFDictionary
+            )
+        } else {
+            descriptor = CTFontDescriptorCreateWithAttributes([
+                kCTFontFamilyNameAttribute: family.familyName ?? "Helvetica Neue",
+                kCTFontTraitsAttribute: traits
+            ] as CFDictionary)
+        }
+
+        let font = CTFontCreateWithFontDescriptor(descriptor, pointSize, nil)
+        guard italic, !CTFontGetSymbolicTraits(font).contains(.traitItalic) else { return font }
+        var slant = CGAffineTransform(a: 1, b: 0, c: 0.21, d: 1, tx: 0, ty: 0)
+        return CTFontCreateCopyWithAttributes(font, pointSize, &slant, nil)
+    }
+
+    public static func lines(of text: String) -> [String] {
+        let lines = text.components(separatedBy: .newlines)
+        return lines.isEmpty ? [""] : lines
+    }
+
+    /// Size of the glyph area (without background padding).
+    public static func textSize(
+        _ text: String,
+        fontSize: Double,
+        weight: AnnotationFontWeight,
+        family: AnnotationFontFamily = .system,
+        italic: Bool = false
+    ) -> CGSize {
+        let size = clampedFontSize(fontSize)
+        let font = font(size: size, weight: weight, family: family, italic: italic)
+        let lines = lines(of: text)
+        var maxWidth: CGFloat = 0
+        for line in lines where !line.isEmpty {
+            let attrs: [CFString: Any] = [kCTFontAttributeName: font]
+            if let attr = CFAttributedStringCreate(nil, line as CFString, attrs as CFDictionary) {
+                let ctLine = CTLineCreateWithAttributedString(attr)
+                maxWidth = max(maxWidth, CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil)))
+            }
+        }
+        return CGSize(
+            width: max(CGFloat(size) * 0.5, ceil(maxWidth)),
+            height: CGFloat(lines.count) * CGFloat(size) * lineHeightMultiplier
+        )
+    }
+
+    /// Horizontal / vertical padding of the background pill around the text.
+    public static func backgroundPadding(fontSize: Double) -> CGSize {
+        let size = CGFloat(clampedFontSize(fontSize))
+        return CGSize(width: max(4, size * 0.35), height: max(2, size * 0.14))
+    }
+
+    public static func backgroundCornerRadius(fontSize: Double) -> CGFloat {
+        max(3, CGFloat(clampedFontSize(fontSize)) * 0.28)
+    }
+}
+
 public struct AnnotationPoint: Codable, Equatable, Sendable {
     public var x: Double
     public var y: Double
@@ -152,6 +332,11 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
     public var points: [AnnotationPoint]
     public var text: String
     public var fontSize: Double
+    public var fontWeight: AnnotationFontWeight
+    public var fontFamily: AnnotationFontFamily
+    public var italic: Bool
+    /// Optional filled background behind text annotations.
+    public var backgroundColor: AnnotationColor?
     public var stepNumber: Int
 
     public init(
@@ -164,6 +349,10 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
         points: [CGPoint] = [],
         text: String = "",
         fontSize: Double = 20,
+        fontWeight: AnnotationFontWeight = .semibold,
+        fontFamily: AnnotationFontFamily = .system,
+        italic: Bool = false,
+        backgroundColor: AnnotationColor? = nil,
         stepNumber: Int = 1
     ) {
         self.id = id
@@ -175,6 +364,10 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
         self.points = points.map { AnnotationPoint($0) }
         self.text = text
         self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.fontFamily = fontFamily
+        self.italic = italic
+        self.backgroundColor = backgroundColor
         self.stepNumber = stepNumber
     }
 
@@ -190,15 +383,31 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
         switch tool {
         case .arrow, .line:
             return [.start, .end]
-        case .rectangle, .circle, .blur:
+        case .rectangle, .circle, .blur, .text:
             return [.topLeft, .topRight, .bottomLeft, .bottomRight]
-        case .freehand, .highlighter, .text, .step, .select:
+        case .freehand, .highlighter, .step, .select:
             return []
         }
     }
 
+    /// Outline used for text selection chrome; its corners are the text scale handles.
+    public var textSelectionRect: CGRect {
+        let inset = AnnotationTextLayout.selectionInset
+        return visualBounds().insetBy(dx: -inset, dy: -inset)
+    }
+
+    /// Glyph-area size for text annotations (excludes background padding).
+    public var textContentSize: CGSize {
+        AnnotationTextLayout.textSize(text, fontSize: fontSize, weight: fontWeight, family: fontFamily, italic: italic)
+    }
+
+    /// The resolved font for text annotations.
+    public var textFont: CTFont {
+        AnnotationTextLayout.font(size: fontSize, weight: fontWeight, family: fontFamily, italic: italic)
+    }
+
     public func handlePoint(for handle: AnnotationHandle) -> CGPoint {
-        let rect = boundingRect
+        let rect = tool == .text ? textSelectionRect : boundingRect
         switch handle {
         case .start:
             return start.cgPoint
@@ -240,19 +449,16 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
             let r = max(13.0, lineWidth * 3.8)
             return CGRect(x: start.x - r, y: start.y - r, width: r * 2, height: r * 2)
         case .text:
-            let effectiveFontSize = max(12.0, fontSize)
             let size: CGSize
             if let textSizeProvider {
-                size = textSizeProvider(text, effectiveFontSize)
+                size = textSizeProvider(text, AnnotationTextLayout.clampedFontSize(fontSize))
             } else {
-                let lines = text.components(separatedBy: .newlines)
-                let maxChars = max(1, lines.map(\.count).max() ?? 1)
-                size = CGSize(
-                    width: CGFloat(maxChars) * effectiveFontSize * 0.62,
-                    height: CGFloat(max(1, lines.count)) * effectiveFontSize * 1.28
-                )
+                size = textContentSize
             }
-            return CGRect(origin: start.cgPoint, size: size)
+            let content = CGRect(origin: start.cgPoint, size: size)
+            guard backgroundColor != nil else { return content }
+            let pad = AnnotationTextLayout.backgroundPadding(fontSize: fontSize)
+            return content.insetBy(dx: -pad.width, dy: -pad.height)
         case .freehand, .highlighter:
             let rect: CGRect
             if points.isEmpty {
@@ -373,6 +579,8 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
             default:
                 break
             }
+        case .text:
+            applyTextScaleDrag(handle: handle, to: point, original: original)
         case .rectangle, .circle, .blur:
             let origRect = original.boundingRect
             let anchor: CGPoint
@@ -405,6 +613,41 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
         default:
             break
         }
+    }
+
+    /// Scales a text annotation's font size by dragging one corner of its selection rectangle,
+    /// keeping the opposite corner pinned in place.
+    private mutating func applyTextScaleDrag(handle: AnnotationHandle, to point: CGPoint, original: AnnotationItem) {
+        let origRect = original.textSelectionRect
+        let anchor: CGPoint
+        switch handle {
+        case .topLeft: anchor = CGPoint(x: origRect.maxX, y: origRect.maxY)
+        case .topRight: anchor = CGPoint(x: origRect.minX, y: origRect.maxY)
+        case .bottomLeft: anchor = CGPoint(x: origRect.maxX, y: origRect.minY)
+        case .bottomRight: anchor = CGPoint(x: origRect.minX, y: origRect.minY)
+        case .start, .end: return
+        }
+
+        let origW = max(1.0, origRect.width)
+        let origH = max(1.0, origRect.height)
+        let scale = max(abs(point.x - anchor.x) / origW, abs(point.y - anchor.y) / origH)
+        fontSize = (AnnotationTextLayout.clampedFontSize(original.fontSize * scale) * 2).rounded() / 2
+
+        // Re-measure at the new size and pin the anchor corner.
+        start = AnnotationPoint(x: 0, y: 0)
+        end = start
+        let rect = textSelectionRect
+        let dx: CGFloat
+        let dy: CGFloat
+        switch handle {
+        case .topLeft: dx = anchor.x - rect.maxX; dy = anchor.y - rect.maxY
+        case .topRight: dx = anchor.x - rect.minX; dy = anchor.y - rect.maxY
+        case .bottomLeft: dx = anchor.x - rect.maxX; dy = anchor.y - rect.minY
+        case .bottomRight: dx = anchor.x - rect.minX; dy = anchor.y - rect.minY
+        case .start, .end: dx = 0; dy = 0
+        }
+        start = AnnotationPoint(x: dx, y: dy)
+        end = start
     }
 
     public static func groupBounds(
@@ -507,7 +750,7 @@ public struct AnnotationItem: Identifiable, Codable, Equatable, Sendable {
 
         if tool == .text {
             let avgScale = (scaleX + scaleY) * 0.5
-            fontSize = min(160.0, max(10.0, original.fontSize * avgScale))
+            fontSize = AnnotationTextLayout.clampedFontSize(original.fontSize * avgScale)
         }
     }
 

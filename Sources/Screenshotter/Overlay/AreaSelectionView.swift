@@ -36,7 +36,7 @@ private enum ResizeHandle: CaseIterable {
 private enum DragMode {
     case none
     case creatingSelection(origin: CGPoint, canCancelOnClick: Bool)
-    case pendingOutsideClickOrReselect(origin: CGPoint)
+    case pendingOutsideClickOrReselect(origin: CGPoint, cancelOnClick: Bool)
     case movingSelection(startMouse: CGPoint, originalRect: CGRect)
     case resizingSelection(handle: ResizeHandle, startMouse: CGPoint, originalRect: CGRect)
     case drawingAnnotation(startedOutsideSelection: Bool)
@@ -65,9 +65,20 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     public let toolbarModel = AnnotationToolbarModel()
 
     private var toolbarHostingView: NSHostingView<AnnotationToolbarView>?
-    private var activeTextField: NSTextField?
-    private var activeTextOrigin: CGPoint = .zero
-    private var editingExistingTextID: UUID?
+    public let textStyleModel = TextStyleBarModel()
+    private var textStyleBarHostingView: NSHostingView<TextStyleBarView>?
+
+    // Inline text editing: the edited item lives in `annotations` (hidden while the field is shown).
+    private var activeTextField: InlineTextField?
+    private var editingTextID: UUID?
+    private var textEditBaseline: [AnnotationItem]?
+    /// Snapshot taken when a font-size slider drag starts, so the whole drag is one undo step.
+    private var textStyleUndoSnapshot: [AnnotationItem]?
+    /// While the size slider is dragged the style bar stays put, so it can't move out from under the pointer.
+    private var isDraggingTextSizeSlider = false
+
+    // Last used text style (persisted across captures), applied to newly created text.
+    private var textStyleMemory = TextStyleMemory.load()
 
     private var selectionRect: CGRect?
     private var hasCommittedSelection = false
@@ -106,7 +117,13 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             self?.selectOrToggleTool(tool)
         }
         toolbarModel.onSelectColor = { [weak self] color in
-            self?.applySelectedColorToSelectionIfNeeded(color)
+            guard let self else { return }
+            // Picking a color with nothing selected also sets the color for the next text.
+            if self.selectedAnnotationIDs.isEmpty && self.editingTextID == nil {
+                self.textStyleMemory.color = color
+                self.textStyleMemory.save()
+            }
+            self.applySelectedColorToSelectionIfNeeded(color)
         }
         toolbarModel.onStrokeWidthChanged = { [weak self] width in
             self?.applyStrokeWidthToSelectionIfNeeded(width)
@@ -137,6 +154,89 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         hosting.isHidden = true
         addSubview(hosting)
         self.toolbarHostingView = hosting
+
+        setupTextStyleBar()
+    }
+
+    private func setupTextStyleBar() {
+        textStyleModel.onFontSizeChanged = { [weak self] size in
+            self?.applyTextStyle { $0.fontSize = size }
+        }
+        textStyleModel.onFontSizeEditingChanged = { [weak self] editing in
+            guard let self else { return }
+            if editing {
+                self.isDraggingTextSizeSlider = true
+                if self.textStyleUndoSnapshot == nil, self.editingTextID == nil {
+                    self.textStyleUndoSnapshot = self.annotations
+                }
+            } else {
+                self.isDraggingTextSizeSlider = false
+                if let snapshot = self.textStyleUndoSnapshot {
+                    self.textStyleUndoSnapshot = nil
+                    if snapshot != self.annotations {
+                        self.pushUndoSnapshot(snapshot)
+                    }
+                }
+                self.syncToolbarState()
+            }
+        }
+        textStyleModel.onFontFamilyChanged = { [weak self] family in
+            self?.applyTextStyle { $0.fontFamily = family }
+        }
+        textStyleModel.onItalicChanged = { [weak self] italic in
+            self?.applyTextStyle { $0.italic = italic }
+        }
+        textStyleModel.onFontWeightChanged = { [weak self] weight in
+            self?.applyTextStyle { $0.fontWeight = weight }
+        }
+        textStyleModel.onTextColorChanged = { [weak self] color in
+            self?.toolbarModel.selectedColor = color
+            self?.applyTextStyle { $0.color = color }
+        }
+        textStyleModel.onBackgroundChanged = { [weak self] background in
+            self?.applyTextStyle { item in
+                item.backgroundColor = background
+                // Keep text readable when the background is close to the text color.
+                if let background, abs(background.luminance - item.color.luminance) < 0.3 {
+                    item.color = background.luminance > 0.55 ? .black : .white
+                }
+            }
+        }
+        textStyleModel.onEditText = { [weak self] in
+            guard let self, let id = self.styleTargetTextID,
+                  let item = self.annotations.first(where: { $0.id == id }) else { return }
+            self.beginTextEntry(at: item.start.cgPoint, editingItem: item)
+        }
+        textStyleModel.onDelete = { [weak self] in
+            guard let self else { return }
+            if self.activeTextField != nil {
+                self.activeTextField?.stringValue = ""
+                self.commitActiveTextFieldIfNeeded()
+            } else {
+                self.deleteSelectedAnnotations()
+            }
+        }
+        textStyleModel.onSizeFieldFinished = { [weak self] in
+            guard let self else { return }
+            if let field = self.activeTextField {
+                if self.window?.firstResponder !== field.currentEditor() {
+                    self.window?.makeFirstResponder(field)
+                    let length = (field.stringValue as NSString).length
+                    field.currentEditor()?.selectedRange = NSRange(location: length, length: 0)
+                    self.styleActiveTextField(restartEditing: false)
+                }
+            } else {
+                self.window?.makeFirstResponder(self)
+            }
+        }
+        textStyleModel.onLayoutChanged = { [weak self] in
+            self?.updateTextStyleBar()
+        }
+
+        let hosting = NSHostingView(rootView: TextStyleBarView(model: textStyleModel))
+        hosting.isHidden = true
+        addSubview(hosting)
+        self.textStyleBarHostingView = hosting
     }
 
     public override func updateTrackingAreas() {
@@ -180,6 +280,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
         // 3. Draw committed + in-progress annotations across the entire overlay (even outside the selection).
         if !annotations.isEmpty || inProgressAnnotation != nil {
+            // The text being edited is rendered by the real renderer too (the inline field is a transparent
+            // caret/selection layer on top), so the preview matches the final capture exactly.
             renderer.draw(
                 annotations: annotations,
                 in: ctx,
@@ -512,6 +614,19 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             ctx.strokePath()
             ctx.setLineDash(phase: 0, lengths: [])
 
+        case .text:
+            let path = CGPath(roundedRect: item.textSelectionRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.65).cgColor)
+            ctx.setLineWidth(2.2)
+            ctx.setLineDash(phase: 0, lengths: [5, 4])
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.setStrokeColor(accent)
+            ctx.setLineWidth(1.25)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+
         case .rectangle, .circle, .blur:
             let box = item.boundingRect.insetBy(dx: -3, dy: -3)
             ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor)
@@ -520,10 +635,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             ctx.stroke(box)
             ctx.setLineDash(phase: 0, lengths: [])
 
-        case .freehand, .highlighter, .text, .step:
-            let boundsRect = item.visualBounds(textSizeProvider: { [weak self] text, size in
-                self?.measureTextSize(text, fontSize: size) ?? .zero
-            }).insetBy(dx: -6, dy: -6)
+        case .freehand, .highlighter, .step:
+            let boundsRect = item.visualBounds().insetBy(dx: -6, dy: -6)
             let path = CGPath(roundedRect: boundsRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.65).cgColor)
             ctx.setLineWidth(2.2)
@@ -565,9 +678,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         let accent = NSColor.controlAccentColor.cgColor
 
         for item in items {
-            let itemBounds = item.visualBounds(textSizeProvider: { [weak self] text, size in
-                self?.measureTextSize(text, fontSize: size) ?? .zero
-            }).insetBy(dx: -3, dy: -3)
+            let itemBounds = item.visualBounds().insetBy(dx: -3, dy: -3)
             let itemPath = CGPath(roundedRect: itemBounds, cornerWidth: 5, cornerHeight: 5, transform: nil)
             ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor)
             ctx.setLineWidth(1.1)
@@ -621,9 +732,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     private func selectedGroupBounds() -> CGRect? {
         let items = selectedAnnotations()
         guard !items.isEmpty else { return nil }
-        return AnnotationItem.groupBounds(of: items) { [weak self] text, size in
-            self?.measureTextSize(text, fontSize: size) ?? .zero
-        }
+        return AnnotationItem.groupBounds(of: items)
     }
 
     private func hitTestGroupHandle(at point: CGPoint, in groupRect: CGRect, tolerance: CGFloat = 10.0) -> AnnotationHandle? {
@@ -651,6 +760,95 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         toolbarModel.canRedo = !redoSnapshots.isEmpty
         toolbarModel.hasAnnotations = !annotations.isEmpty
         toolbarModel.selectedAnnotationCount = selectedAnnotationIDs.count
+        updateTextStyleBar()
+    }
+
+    // MARK: - Text Style Bar
+
+    /// The text annotation the floating style bar edits: the one being typed, or a single selected text.
+    private var styleTargetTextID: UUID? {
+        if let editingTextID { return editingTextID }
+        guard hasCommittedSelection,
+              toolbarModel.selectedTool == .select,
+              selectedAnnotationIDs.count == 1,
+              let id = selectedAnnotationIDs.first,
+              annotations.first(where: { $0.id == id })?.tool == .text else { return nil }
+        return id
+    }
+
+    private func updateTextStyleBar() {
+        guard let bar = textStyleBarHostingView else { return }
+        guard let id = styleTargetTextID, let item = annotations.first(where: { $0.id == id }) else {
+            bar.isHidden = true
+            if textStyleModel.expandedPalette != .none {
+                textStyleModel.expandedPalette = .none
+            }
+            return
+        }
+
+        let model = textStyleModel
+        if model.fontSize != item.fontSize { model.fontSize = item.fontSize }
+        if model.fontWeight != item.fontWeight { model.fontWeight = item.fontWeight }
+        if model.fontFamily != item.fontFamily { model.fontFamily = item.fontFamily }
+        if model.italic != item.italic { model.italic = item.italic }
+        if model.textColor != item.color { model.textColor = item.color }
+        if model.backgroundColor != item.backgroundColor { model.backgroundColor = item.backgroundColor }
+        let editing = editingTextID != nil
+        if model.isEditingText != editing { model.isEditingText = editing }
+
+        bar.isHidden = false
+        if isDraggingTextSizeSlider {
+            return
+        }
+
+        var anchor = item.textSelectionRect
+        if let field = activeTextField {
+            anchor = anchor.union(field.frame)
+        }
+
+        bar.layoutSubtreeIfNeeded()
+        let size = bar.fittingSize
+        let margin: CGFloat = 8
+        let x = max(margin, min(bounds.width - size.width - margin, anchor.minX))
+        var y = anchor.minY - size.height - 8
+        if y < margin {
+            y = min(bounds.height - size.height - margin, anchor.maxY + 8)
+        }
+        bar.frame = CGRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
+    }
+
+    /// Applies a style mutation to the targeted text annotation (undoable; folded into the edit session while typing).
+    private func applyTextStyle(_ mutate: (inout AnnotationItem) -> Void) {
+        guard let id = styleTargetTextID, let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        var updated = annotations[idx]
+        mutate(&updated)
+        guard updated != annotations[idx] else { return }
+        if editingTextID == nil && textStyleUndoSnapshot == nil {
+            pushUndoSnapshot(annotations)
+        }
+        annotations[idx] = updated
+        rememberTextStyle(updated)
+        toolbarModel.selectedColor = updated.color
+        if activeTextField != nil {
+            styleActiveTextField(restartEditing: true)
+        } else {
+            // Keep keyboard shortcuts (Delete, arrows, tool keys) working after clicking the style bar.
+            window?.makeFirstResponder(self)
+        }
+        syncToolbarState()
+        needsDisplay = true
+    }
+
+    private func rememberTextStyle(_ item: AnnotationItem) {
+        textStyleMemory = TextStyleMemory(
+            fontSize: item.fontSize,
+            fontWeight: item.fontWeight,
+            fontFamily: item.fontFamily,
+            italic: item.italic,
+            color: item.color,
+            backgroundColor: item.backgroundColor
+        )
+        textStyleMemory.save()
     }
 
     // MARK: - Mouse Handling
@@ -665,6 +863,10 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
     private func updateCursor(for point: CGPoint) {
         if let toolbar = toolbarHostingView, !toolbar.isHidden, toolbar.frame.contains(point) {
+            NSCursor.arrow.set()
+            return
+        }
+        if let bar = textStyleBarHostingView, !bar.isHidden, bar.frame.contains(point) {
             NSCursor.arrow.set()
             return
         }
@@ -724,27 +926,9 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         return nil
     }
 
-    private func measureTextSize(_ text: String, fontSize: Double) -> CGSize {
-        let effective = max(12.0, fontSize)
-        let lines = text.components(separatedBy: .newlines)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: effective, weight: .semibold)
-        ]
-        var maxWidth: CGFloat = 20
-        for line in lines {
-            let w = (line as NSString).size(withAttributes: attrs).width
-            maxWidth = max(maxWidth, w)
-        }
-        let lineHeight = effective * 1.28
-        let totalHeight = CGFloat(max(1, lines.count)) * lineHeight
-        return CGSize(width: maxWidth, height: totalHeight)
-    }
-
     private func hitTestAnnotation(at point: CGPoint) -> AnnotationItem? {
         annotations.reversed().first { item in
-            item.hitTest(point: point) { [weak self] text, fontSize in
-                self?.measureTextSize(text, fontSize: fontSize) ?? .zero
-            }
+            item.id != editingTextID && item.hitTest(point: point)
         }
     }
 
@@ -757,10 +941,21 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             super.mouseDown(with: event)
             return
         }
+        if let bar = textStyleBarHostingView, !bar.isHidden, bar.frame.contains(point) {
+            super.mouseDown(with: event)
+            return
+        }
 
-        // If a text input is active and user clicked elsewhere, commit it first.
-        if let tf = activeTextField, !tf.frame.contains(point) {
+        // Clicking away from the inline text field commits the text and only deselects it.
+        if let tf = activeTextField, !tf.textHitRect.contains(point) {
             commitActiveTextFieldIfNeeded()
+            updateCursor(for: point)
+            return
+        }
+
+        // Take keyboard focus back from the style bar's size field (if it had it).
+        if activeTextField == nil, window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
         }
 
         if !hasCommittedSelection {
@@ -871,7 +1066,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 return
             }
 
-            if !selectedAnnotationIDs.isEmpty {
+            let hadSelection = !selectedAnnotationIDs.isEmpty
+            if hadSelection {
                 selectedAnnotationIDs.removeAll()
                 syncToolbarState()
                 needsDisplay = true
@@ -886,7 +1082,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 NSCursor.closedHand.set()
                 dragMode = .movingSelection(startMouse: point, originalRect: rect)
             } else {
-                dragMode = .pendingOutsideClickOrReselect(origin: point)
+                // A click outside only deselects when something was selected; otherwise it cancels.
+                dragMode = .pendingOutsideClickOrReselect(origin: point, cancelOnClick: !hadSelection)
             }
             return
         }
@@ -907,7 +1104,11 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         // Annotation tools work anywhere across the overlay (inside or outside the selection rectangle).
         switch toolbarModel.selectedTool {
         case .text:
-            beginTextEntry(at: point)
+            if let hit = hitTestAnnotation(at: point), hit.tool == .text {
+                beginTextEntry(at: hit.start.cgPoint, editingItem: hit)
+            } else {
+                beginTextEntry(at: point)
+            }
         case .step:
             pushUndoSnapshot(annotations)
             let item = AnnotationItem(
@@ -956,7 +1157,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         case .none:
             break
 
-        case .pendingOutsideClickOrReselect(let origin):
+        case .pendingOutsideClickOrReselect(let origin, _):
             guard hypot(point.x - origin.x, point.y - origin.y) >= 6 else { return }
             selectedAnnotationIDs.removeAll()
             hasCommittedSelection = false
@@ -1088,6 +1289,10 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             )
             needsDisplay = true
         }
+
+        if styleTargetTextID != nil {
+            updateTextStyleBar()
+        }
     }
 
     public override func mouseUp(with event: NSEvent) {
@@ -1113,8 +1318,10 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 needsDisplay = true
             }
 
-        case .pendingOutsideClickOrReselect:
-            onCancel?()
+        case .pendingOutsideClickOrReselect(_, let cancelOnClick):
+            if cancelOnClick {
+                onCancel?()
+            }
 
         case .movingSelection, .resizingSelection:
             positionToolbar()
@@ -1155,9 +1362,22 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             }
             needsDisplay = true
 
-        case .editingAnnotationHandle(_, _, _, let didMutate),
-             .transformingAnnotationGroup(_, _, _, _, let didMutate):
+        case .editingAnnotationHandle(let id, _, _, let didMutate):
             if didMutate {
+                // Scaling text via its frame also updates the remembered text style.
+                if let item = annotations.first(where: { $0.id == id }), item.tool == .text {
+                    rememberTextStyle(item)
+                }
+                syncToolbarState()
+            }
+            needsDisplay = true
+
+        case .transformingAnnotationGroup(let ids, _, _, _, let didMutate):
+            if didMutate {
+                // Scaling text via the group rectangle also updates the remembered text style.
+                if let text = annotations.last(where: { ids.contains($0.id) && $0.tool == .text }) {
+                    rememberTextStyle(text)
+                }
                 syncToolbarState()
             }
             needsDisplay = true
@@ -1293,44 +1513,152 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
     // MARK: - Inline Text Input
 
+    /// Starts typing a new text annotation at `point`, or re-edits `editingItem` in place.
+    /// Switches to the Select / Edit tool so clicking away only commits + deselects.
     private func beginTextEntry(at point: CGPoint, editingItem: AnnotationItem? = nil) {
         commitActiveTextFieldIfNeeded()
 
-        let effectiveLineWidth = editingItem?.lineWidth ?? toolbarModel.lineWidth
-        let effectiveColor = editingItem?.color ?? toolbarModel.selectedColor
-        let fontSize = editingItem.map { max(16.0, $0.fontSize) } ?? max(16.0, effectiveLineWidth * 5.2)
-        let fieldWidth = min(280.0, max(140.0, bounds.width - 16.0))
-        let fieldHeight = fontSize + 14.0
-        let fieldX = max(8.0, min(point.x, bounds.width - fieldWidth - 8.0))
-        let fieldY = max(8.0, min(point.y - 4.0, bounds.height - fieldHeight - 8.0))
-        let field = NSTextField(frame: CGRect(x: fieldX, y: fieldY, width: fieldWidth, height: fieldHeight))
+        let baseline = annotations
+        let itemID: UUID
+        if let editingItem {
+            itemID = editingItem.id
+        } else {
+            let fontSize = textStyleMemory.fontSize ?? max(16.0, toolbarModel.lineWidth * 5.2)
+            let lineHeight = CGFloat(fontSize) * AnnotationTextLayout.lineHeightMultiplier
+            let origin = CGPoint(x: point.x, y: point.y - lineHeight / 2)
+            let item = AnnotationItem(
+                tool: .text,
+                color: textStyleMemory.color ?? toolbarModel.selectedColor,
+                lineWidth: toolbarModel.lineWidth,
+                start: origin,
+                end: origin,
+                fontSize: fontSize,
+                fontWeight: textStyleMemory.fontWeight,
+                fontFamily: textStyleMemory.fontFamily,
+                italic: textStyleMemory.italic,
+                backgroundColor: textStyleMemory.backgroundColor
+            )
+            annotations.append(item)
+            itemID = item.id
+        }
+
+        textEditBaseline = baseline
+        editingTextID = itemID
+        selectedAnnotationIDs.removeAll()
+        toolbarModel.selectedTool = .select
+
+        let field = InlineTextField(frame: .zero)
+        field.cell = CenteredTextFieldCell(textCell: "")
+        field.isEditable = true
+        field.isSelectable = true
         field.isBordered = false
-        field.drawsBackground = true
-        field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
         field.wantsLayer = true
-        field.layer?.cornerRadius = 5
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        field.textColor = NSColor(
-            red: effectiveColor.red,
-            green: effectiveColor.green,
-            blue: effectiveColor.blue,
-            alpha: 1.0
-        )
-        field.placeholderString = "Type text… (Enter to place)"
+        field.placeholderString = "Type text…"
         field.stringValue = editingItem?.text ?? ""
         field.delegate = self
 
-        addSubview(field)
-        editingExistingTextID = editingItem?.id
+        addSubview(field, positioned: .below, relativeTo: toolbarHostingView)
         activeTextField = field
-        activeTextOrigin = CGPoint(x: fieldX, y: fieldY + 4.0)
+        styleActiveTextField(restartEditing: false)
         window?.makeFirstResponder(field)
+        field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+        styleActiveTextField(restartEditing: false)
+
+        syncToolbarState()
+        updateCursor(for: currentMousePoint)
+        needsDisplay = true
+    }
+
+    /// Matches the inline field's font, colors and frame to the edited annotation.
+    private func styleActiveTextField(restartEditing: Bool) {
+        guard let field = activeTextField,
+              let id = editingTextID,
+              let item = annotations.first(where: { $0.id == id }) else { return }
+
+        // The field only provides caret, selection and placeholder; glyphs are drawn by AnnotationRenderer,
+        // so the font must match exactly for the caret to line up.
+        let fontSize = CGFloat(AnnotationTextLayout.clampedFontSize(item.fontSize))
+        let font: NSFont = item.textFont as NSFont
+        if field.font != font {
+            field.font = font
+            if let editor = field.currentEditor() as? NSTextView {
+                editor.font = font
+                editor.typingAttributes[.font] = font
+            }
+        }
+        field.textColor = .clear
+        field.drawsBackground = false
+        field.placeholderAttributedString = NSAttributedString(
+            string: "Type text…",
+            attributes: [
+                .font: font,
+                .foregroundColor: item.color.nsColor.withAlphaComponent(0.45)
+            ]
+        )
+        if let editor = field.currentEditor() as? NSTextView {
+            editor.insertionPointColor = item.color.nsColor
+            editor.textColor = .clear
+            editor.drawsBackground = false
+        }
+
+        // Text inside a borderless NSTextField starts 2pt in (line fragment padding).
+        let cellInset: CGFloat = 2
+        let lineHeight = fontSize * AnnotationTextLayout.lineHeightMultiplier
+        let textWidth = item.text.isEmpty
+            ? AnnotationTextLayout.textSize(
+                "Type text…",
+                fontSize: item.fontSize,
+                weight: item.fontWeight,
+                family: item.fontFamily,
+                italic: item.italic
+            ).width
+            : item.textContentSize.width
+        // Generous slack so the single-line field never scrolls horizontally (it's transparent anyway).
+        let width = textWidth + fontSize * 2 + 40
+        let frame = CGRect(
+            x: item.start.x - cellInset,
+            y: item.start.y,
+            width: width,
+            height: lineHeight
+        )
+        if field.frame != frame {
+            field.frame = frame
+        }
+        // Only the visible text (plus a little room for the caret) accepts clicks; the rest of the
+        // transparent field passes clicks through so clicking beside the text commits + deselects.
+        let visibleWidth = (item.text.isEmpty ? textWidth : item.textContentSize.width) + cellInset * 2 + 6
+        field.textHitRect = CGRect(x: frame.minX, y: frame.minY, width: visibleWidth, height: frame.height)
+            .insetBy(dx: -2, dy: -2)
+
+        if restartEditing && window?.firstResponder !== field.currentEditor() {
+            // Focus moved to the style bar; resume typing with the caret where it was (or at the end).
+            let length = (field.stringValue as NSString).length
+            window?.makeFirstResponder(field)
+            field.currentEditor()?.selectedRange = NSRange(location: length, length: 0)
+            styleActiveTextField(restartEditing: false)
+            return
+        }
+        updateTextStyleBar()
+        needsDisplay = true
+    }
+
+    public func controlTextDidChange(_ obj: Notification) {
+        guard let field = activeTextField,
+              let id = editingTextID,
+              let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        annotations[idx].text = field.stringValue
+        styleActiveTextField(restartEditing: false)
     }
 
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            commitActiveTextFieldIfNeeded()
+            commitActiveTextFieldIfNeeded(selectAfterCommit: true)
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
@@ -1340,54 +1668,58 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         return false
     }
 
-    private func commitActiveTextFieldIfNeeded() {
-        guard let field = activeTextField else { return }
+    /// Commits the inline text. With `selectAfterCommit` the new text stays selected (style bar + scale handles).
+    private func commitActiveTextFieldIfNeeded(selectAfterCommit: Bool = false) {
+        guard let field = activeTextField, let id = editingTextID else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fontSize = Double(field.font?.pointSize ?? 20)
-        let editingID = editingExistingTextID
+        let baseline = textEditBaseline ?? annotations
+
+        field.delegate = nil
         field.removeFromSuperview()
         activeTextField = nil
-        editingExistingTextID = nil
+        editingTextID = nil
+        textEditBaseline = nil
         window?.makeFirstResponder(self)
 
-        if let editingID, let idx = annotations.firstIndex(where: { $0.id == editingID }) {
+        if let idx = annotations.firstIndex(where: { $0.id == id }) {
             if text.isEmpty {
-                pushUndoSnapshot(annotations)
                 annotations.remove(at: idx)
-                selectedAnnotationIDs.remove(editingID)
-                syncToolbarState()
-                needsDisplay = true
-            } else if annotations[idx].text != text {
-                pushUndoSnapshot(annotations)
+                selectedAnnotationIDs.remove(id)
+            } else {
                 annotations[idx].text = text
-                syncToolbarState()
-                needsDisplay = true
+                rememberTextStyle(annotations[idx])
+                if selectAfterCommit {
+                    toolbarModel.selectedTool = .select
+                    selectedAnnotationIDs = [id]
+                    toolbarModel.selectedColor = annotations[idx].color
+                }
             }
-            return
         }
 
-        if !text.isEmpty {
-            pushUndoSnapshot(annotations)
-            let item = AnnotationItem(
-                tool: .text,
-                color: toolbarModel.selectedColor,
-                lineWidth: toolbarModel.lineWidth,
-                start: activeTextOrigin,
-                end: activeTextOrigin,
-                text: text,
-                fontSize: fontSize
-            )
-            annotations.append(item)
-            syncToolbarState()
-            needsDisplay = true
+        if annotations != baseline {
+            pushUndoSnapshot(baseline)
         }
+        syncToolbarState()
+        needsDisplay = true
     }
 
     private func cancelActiveTextField() {
-        activeTextField?.removeFromSuperview()
+        guard let field = activeTextField else { return }
+        let id = editingTextID
+        field.delegate = nil
+        field.removeFromSuperview()
         activeTextField = nil
-        editingExistingTextID = nil
+        editingTextID = nil
+        if let baseline = textEditBaseline {
+            annotations = baseline
+        }
+        textEditBaseline = nil
+        if let id, annotations.contains(where: { $0.id == id }) {
+            selectedAnnotationIDs = [id]
+        }
         window?.makeFirstResponder(self)
+        syncToolbarState()
+        needsDisplay = true
     }
 
     // MARK: - Actions
@@ -1405,6 +1737,10 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func applySelectedColorToSelectionIfNeeded(_ color: AnnotationColor) {
+        if editingTextID != nil {
+            applyTextStyle { $0.color = color }
+            return
+        }
         guard !selectedAnnotationIDs.isEmpty else { return }
         let anyDiffers = annotations.contains { selectedAnnotationIDs.contains($0.id) && $0.color != color }
         guard anyDiffers else { return }
@@ -1439,9 +1775,6 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         }
         for idx in annotations.indices where selectedAnnotationIDs.contains(annotations[idx].id) {
             annotations[idx].lineWidth = width
-            if annotations[idx].tool == .text {
-                annotations[idx].fontSize = max(16.0, width * 5.2)
-            }
         }
         needsDisplay = true
     }
@@ -1460,6 +1793,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func deleteSelectedAnnotations() {
+        commitActiveTextFieldIfNeeded()
         guard !selectedAnnotationIDs.isEmpty else { return }
         pushUndoSnapshot(annotations)
         annotations.removeAll { selectedAnnotationIDs.contains($0.id) }
@@ -1471,6 +1805,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func undoAnnotation() {
+        commitActiveTextFieldIfNeeded()
         guard let previous = undoSnapshots.popLast() else { return }
         redoSnapshots.append(annotations)
         annotations = previous
@@ -1481,6 +1816,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func redoAnnotation() {
+        commitActiveTextFieldIfNeeded()
         guard let next = redoSnapshots.popLast() else { return }
         undoSnapshots.append(annotations)
         annotations = next
@@ -1491,6 +1827,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func clearAnnotations() {
+        commitActiveTextFieldIfNeeded()
         guard !annotations.isEmpty else { return }
         pushUndoSnapshot(annotations)
         annotations.removeAll()
@@ -1600,5 +1937,99 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         default:
             return current
         }
+    }
+}
+
+/// Text field cell that vertically centers its text, so the inline editor lines up with the rendered annotation.
+private final class CenteredTextFieldCell: NSTextFieldCell {
+    private func centeredRect(forBounds rect: NSRect) -> NSRect {
+        var result = super.titleRect(forBounds: rect)
+        let textHeight = cellSize(forBounds: rect).height
+        if textHeight < result.height {
+            result.origin.y += (result.height - textHeight) / 2
+            result.size.height = textHeight
+        }
+        return result
+    }
+
+    override func titleRect(forBounds rect: NSRect) -> NSRect {
+        centeredRect(forBounds: rect)
+    }
+
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+        super.drawInterior(withFrame: centeredRect(forBounds: cellFrame), in: controlView)
+    }
+
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: centeredRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, event: event)
+    }
+
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
+        super.select(withFrame: centeredRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, start: selStart, length: selLength)
+    }
+}
+
+/// Last used text style, persisted so new text (even in later captures) starts with it.
+private struct TextStyleMemory: Codable {
+    var fontSize: Double?
+    var fontWeight: AnnotationFontWeight = .semibold
+    var fontFamily: AnnotationFontFamily = .system
+    var italic: Bool = false
+    var color: AnnotationColor?
+    var backgroundColor: AnnotationColor?
+
+    init(
+        fontSize: Double? = nil,
+        fontWeight: AnnotationFontWeight = .semibold,
+        fontFamily: AnnotationFontFamily = .system,
+        italic: Bool = false,
+        color: AnnotationColor? = nil,
+        backgroundColor: AnnotationColor? = nil
+    ) {
+        self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.fontFamily = fontFamily
+        self.italic = italic
+        self.color = color
+        self.backgroundColor = backgroundColor
+    }
+
+    // Tolerates data saved by older versions (missing keys fall back to defaults).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize)
+        fontWeight = (try? c.decodeIfPresent(AnnotationFontWeight.self, forKey: .fontWeight)) ?? .semibold
+        fontFamily = (try? c.decodeIfPresent(AnnotationFontFamily.self, forKey: .fontFamily)) ?? .system
+        italic = (try? c.decodeIfPresent(Bool.self, forKey: .italic)) ?? false
+        color = try? c.decodeIfPresent(AnnotationColor.self, forKey: .color)
+        backgroundColor = try? c.decodeIfPresent(AnnotationColor.self, forKey: .backgroundColor)
+    }
+
+    private static let defaultsKey = "textStyleMemory.v1"
+
+    static func load() -> TextStyleMemory {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let memory = try? JSONDecoder().decode(TextStyleMemory.self, from: data) else {
+            return TextStyleMemory()
+        }
+        return memory
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+}
+
+/// Transparent inline editor field whose clickable area is limited to the visible text.
+private final class InlineTextField: NSTextField {
+    /// Clickable area in superview coordinates.
+    var textHitRect: CGRect = .zero
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // `point` is in the superview's coordinate system.
+        guard textHitRect.contains(point) else { return nil }
+        return super.hitTest(point)
     }
 }

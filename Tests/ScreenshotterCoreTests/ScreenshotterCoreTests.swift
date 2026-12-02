@@ -377,6 +377,46 @@ struct ScreenshotterCoreTests {
         #expect(abs(scaledText.fontSize - 40.0) < 0.01)
     }
 
+    @Test("Text annotations scale from selection corners and support weight + background")
+    func textAnnotationStyle() {
+        let text = AnnotationItem(
+            tool: .text,
+            color: .red,
+            start: CGPoint(x: 100, y: 100),
+            end: CGPoint(x: 100, y: 100),
+            text: "Hello world",
+            fontSize: 20
+        )
+        #expect(text.editableHandles.count == 4)
+
+        let original = text.textSelectionRect
+        var scaled = text
+        scaled.applyHandleDrag(
+            handle: .bottomRight,
+            to: CGPoint(x: original.minX + original.width * 2, y: original.minY + original.height * 2),
+            original: text
+        )
+        #expect(abs(scaled.fontSize - 40) < 0.01)
+        // Opposite (top-left) corner stays pinned.
+        #expect(abs(scaled.textSelectionRect.minX - original.minX) < 0.01)
+        #expect(abs(scaled.textSelectionRect.minY - original.minY) < 0.01)
+
+        var shrunk = text
+        shrunk.applyHandleDrag(handle: .topLeft, to: CGPoint(x: original.maxX - 1, y: original.maxY - 1), original: text)
+        #expect(shrunk.fontSize == AnnotationTextLayout.minFontSize)
+        #expect(abs(shrunk.textSelectionRect.maxX - original.maxX) < 0.01)
+        #expect(abs(shrunk.textSelectionRect.maxY - original.maxY) < 0.01)
+
+        let regularWidth = AnnotationTextLayout.textSize("Hello", fontSize: 20, weight: .regular).width
+        let heavyWidth = AnnotationTextLayout.textSize("Hello", fontSize: 20, weight: .heavy).width
+        #expect(heavyWidth > regularWidth)
+
+        var withBackground = text
+        withBackground.backgroundColor = .black
+        #expect(withBackground.visualBounds().contains(text.visualBounds()))
+        #expect(withBackground.visualBounds().width > text.visualBounds().width)
+    }
+
     @Test("GifEncoder coalesces duplicate frames and preserves total delay")
     func gifEncoderCoalescesDuplicateFrames() throws {
         let tempURL = FileManager.default.temporaryDirectory
