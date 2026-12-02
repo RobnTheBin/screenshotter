@@ -12,7 +12,7 @@ public enum ScreenCaptureError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .permissionDenied:
-            return "Screen Recording permission is required. Enable Screenshotter in System Settings → Privacy & Security → Screen & System Audio Recording."
+            return "Screen Recording permission is required. Enable Screenshotter in System Settings → Privacy & Security → Screen & System Audio Recording. If it is already enabled after a rebuild, remove it (−), re-add Screenshotter.app (+), and reopen the app."
         case .displayNotFound:
             return "Could not locate the active display for capture."
         case .captureFailed(let message):
@@ -87,7 +87,8 @@ public final class ScreenCaptureService {
         config.height = max(1, Int((screen.frame.height * scale).rounded()))
         config.showsCursor = showsCursor
         config.capturesAudio = false
-        config.scalesToFit = false
+        config.scalesToFit = true
+        config.captureResolution = .best
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
         do {

@@ -9,12 +9,23 @@ public final class AnnotationToolbarModel: ObservableObject {
     @Published public var canUndo: Bool = false
     @Published public var canRedo: Bool = false
     @Published public var hasAnnotations: Bool = false
+    @Published public var selectedAnnotationCount: Int = 0
+    @Published public var isAdjustingStroke: Bool = false
     @Published public var statusMessage: String?
 
+    public var hasSelectedAnnotation: Bool {
+        selectedAnnotationCount > 0
+    }
+
     public var onSelectTool: ((AnnotationTool) -> Void)?
+    public var onSelectColor: ((AnnotationColor) -> Void)?
+    public var onStrokeWidthChanged: ((Double) -> Void)?
+    public var onStrokeEditingChanged: ((Bool) -> Void)?
+    public var onStrokePreviewChanged: (() -> Void)?
     public var onUndo: (() -> Void)?
     public var onRedo: (() -> Void)?
     public var onClear: (() -> Void)?
+    public var onDeleteOrClear: (() -> Void)?
     public var onStartGif: (() -> Void)?
     public var onStartVideo: (() -> Void)?
     public var onConfirm: (() -> Void)?
@@ -25,12 +36,6 @@ public final class AnnotationToolbarModel: ObservableObject {
 
 public struct AnnotationToolbarView: View {
     @ObservedObject var model: AnnotationToolbarModel
-
-    private let strokePresets: [(label: String, width: Double, dotSize: CGFloat)] = [
-        ("Thin", 2.2, 5),
-        ("Medium", 4.0, 8),
-        ("Thick", 6.5, 11)
-    ]
 
     public init(model: AnnotationToolbarModel) {
         self.model = model
@@ -55,7 +60,6 @@ public struct AnnotationToolbarView: View {
                             tool: tool,
                             isSelected: model.selectedTool == tool
                         ) {
-                            model.selectedTool = tool
                             model.onSelectTool?(tool)
                         }
                     }
@@ -68,6 +72,7 @@ public struct AnnotationToolbarView: View {
                     ForEach(AnnotationColor.palette, id: \.self) { swatch in
                         Button {
                             model.selectedColor = swatch
+                            model.onSelectColor?(swatch)
                         } label: {
                             Circle()
                                 .fill(Color(red: swatch.red, green: swatch.green, blue: swatch.blue))
@@ -88,26 +93,46 @@ public struct AnnotationToolbarView: View {
 
                 toolbarDivider
 
-                // Stroke widths
-                HStack(spacing: 3) {
-                    ForEach(strokePresets, id: \.label) { preset in
-                        Button {
-                            model.lineWidth = preset.width
-                        } label: {
-                            Circle()
-                                .fill(abs(model.lineWidth - preset.width) < 0.8 ? Color.white : Color.white.opacity(0.45))
-                                .frame(width: preset.dotSize, height: preset.dotSize)
-                                .frame(width: 20, height: 24)
-                                .background(
-                                    abs(model.lineWidth - preset.width) < 0.8
-                                        ? Color.white.opacity(0.18)
-                                        : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help("\(preset.label) stroke")
+                // Stroke size slider with inline actual-size dot preview
+                HStack(spacing: 6) {
+                    let isDarkSwatch = (model.selectedColor.red * 0.299 + model.selectedColor.green * 0.587 + model.selectedColor.blue * 0.114) < 0.25
+                    ZStack {
+                        Circle()
+                            .fill(Color(red: model.selectedColor.red, green: model.selectedColor.green, blue: model.selectedColor.blue))
+                            .frame(width: CGFloat(model.lineWidth), height: CGFloat(model.lineWidth))
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(isDarkSwatch ? 0.55 : 0.0), lineWidth: 0.75)
+                            )
                     }
+                    .frame(width: 24, height: 24)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .help("Stroke size preview (\(String(format: "%.1f", model.lineWidth)) pt)")
+
+                    StrokeSizeSlider(
+                        value: Binding(
+                            get: { model.lineWidth },
+                            set: { newValue in
+                                model.lineWidth = newValue
+                                model.onStrokeWidthChanged?(newValue)
+                                model.onStrokePreviewChanged?()
+                            }
+                        ),
+                        range: 1.5...16.0,
+                        step: 0.5,
+                        onEditingChanged: { editing in
+                            model.isAdjustingStroke = editing
+                            model.onStrokeEditingChanged?(editing)
+                            model.onStrokePreviewChanged?()
+                        }
+                    )
+                    .frame(width: 78, height: 24)
+                    .help("Drag to adjust stroke size")
+
+                    Text(String(format: "%.0fpt", model.lineWidth))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .frame(width: 28, alignment: .trailing)
                 }
 
                 toolbarDivider
@@ -120,8 +145,15 @@ public struct AnnotationToolbarView: View {
                     IconActionButton(symbol: "arrow.uturn.forward", help: "Redo (⇧⌘Z)", disabled: !model.canRedo) {
                         model.onRedo?()
                     }
-                    IconActionButton(symbol: "trash", help: "Clear Annotations", disabled: !model.hasAnnotations) {
-                        model.onClear?()
+                    IconActionButton(
+                        symbol: "trash",
+                        help: model.selectedAnnotationCount > 1
+                            ? "Delete \(model.selectedAnnotationCount) Selected (⌫)"
+                            : (model.hasSelectedAnnotation ? "Delete Selected (⌫)" : "Clear Annotations"),
+                        disabled: !model.hasSelectedAnnotation && !model.hasAnnotations,
+                        tint: model.hasSelectedAnnotation ? Color.red.opacity(0.92) : nil
+                    ) {
+                        model.onDeleteOrClear?()
                     }
                 }
 
@@ -227,15 +259,19 @@ private struct IconActionButton: View {
     let symbol: String
     let help: String
     let disabled: Bool
+    var tint: Color? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(disabled ? Color.white.opacity(0.28) : Color.white.opacity(0.82))
+                .foregroundStyle(disabled ? Color.white.opacity(0.28) : (tint ?? Color.white.opacity(0.82)))
                 .frame(width: 26, height: 26)
-                .background(Color.white.opacity(disabled ? 0.0 : 0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(
+                    (tint != nil && !disabled ? tint!.opacity(0.18) : Color.white.opacity(disabled ? 0.0 : 0.08)),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -275,5 +311,58 @@ private struct RecordingTriggerButton: View {
         }
         .buttonStyle(.plain)
         .help("Record \(title) (\(keyHint))")
+    }
+}
+
+private struct StrokeSizeSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let onEditingChanged: (Bool) -> Void
+
+    private var fraction: Double {
+        let span = max(0.001, range.upperBound - range.lowerBound)
+        return min(1, max(0, (value - range.lowerBound) / span))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let thumbSize: CGFloat = 12
+            let trackWidth = max(1, geo.size.width - thumbSize)
+            let thumbCenterX = thumbSize / 2 + trackWidth * fraction
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(height: 4)
+                    .padding(.horizontal, thumbSize / 2)
+
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: max(4, trackWidth * fraction), height: 4)
+                    .padding(.leading, thumbSize / 2)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .shadow(color: .black.opacity(0.35), radius: 2, x: 0, y: 1)
+                    .position(x: thumbCenterX, y: geo.size.height / 2)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        onEditingChanged(true)
+                        let usable = max(1, geo.size.width - thumbSize)
+                        let normalized = min(1, max(0, (drag.location.x - thumbSize / 2) / usable))
+                        let raw = range.lowerBound + normalized * (range.upperBound - range.lowerBound)
+                        let stepped = (raw / step).rounded() * step
+                        value = min(range.upperBound, max(range.lowerBound, stepped))
+                    }
+                    .onEnded { _ in
+                        onEditingChanged(false)
+                    }
+            )
+        }
     }
 }

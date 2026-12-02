@@ -35,7 +35,8 @@ let package = Package(
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers"),
-                .linkedFramework("QuickLookUI")
+                .linkedFramework("QuickLookUI"),
+                .linkedFramework("VideoToolbox")
             ]
         ),
         .testTarget(

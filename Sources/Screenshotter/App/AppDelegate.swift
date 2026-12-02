@@ -26,6 +26,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.recordingOverlayController.dismiss()
         coordinator?.hotkeyManager.stop()
     }
 

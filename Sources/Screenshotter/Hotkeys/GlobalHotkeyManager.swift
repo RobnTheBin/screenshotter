@@ -67,13 +67,16 @@ public final class GlobalHotkeyManager {
                 nil,
                 &hotKeyID
             )
-            guard status == noErr else { return status }
+            guard status == noErr, hotKeyID.signature == GlobalHotkeyManager.signature else {
+                return OSStatus(eventNotHandledErr)
+            }
 
             let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-            if let action = HotkeyAction(rawValue: hotKeyID.id) {
-                Task { @MainActor in
-                    manager.onTrigger?(action)
-                }
+            guard let action = HotkeyAction(rawValue: hotKeyID.id) else {
+                return OSStatus(eventNotHandledErr)
+            }
+            Task { @MainActor in
+                manager.onTrigger?(action)
             }
             return noErr
         }

@@ -75,15 +75,18 @@ public struct ThumbnailCardView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Preview area
+            // Opaque preview container over Liquid Glass bezel
             ZStack {
-                Color(nsColor: NSColor(white: 0.12, alpha: 1.0))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: NSColor(white: 0.10, alpha: 1.0)))
 
                 if let image = model.previewImage {
                     Image(nsImage: image)
+                        .renderingMode(.original)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
                     ProgressView()
                         .controlSize(.small)
@@ -102,7 +105,7 @@ public struct ThumbnailCardView: View {
                         HStack(spacing: 4) {
                             Image(systemName: model.item.kind.symbolName)
                                 .font(.system(size: 9.5, weight: .bold))
-                            Text(model.item.kind.badgeLabel)
+                            Text(model.item.displayBadgeLabel)
                                 .font(.system(size: 9.5, weight: .bold, design: .rounded))
                             if let duration = model.item.formattedDuration {
                                 Text(duration)
@@ -132,10 +135,10 @@ public struct ThumbnailCardView: View {
                                     .font(.system(size: 9.5, weight: .bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 20, height: 20)
-                                    .background(Color.black.opacity(0.65), in: Circle())
+                                    .background(Color.black.opacity(0.60), in: Circle())
                             }
                             .buttonStyle(.plain)
-                            .help("Dismiss (or drag right)")
+                            .help("Dismiss (drag or two-finger swipe right)")
                         }
                     }
                     .padding(8)
@@ -148,14 +151,19 @@ public struct ThumbnailCardView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.78), in: Capsule())
+                            .background(Color.black.opacity(0.72), in: Capsule())
                             .padding(.bottom, 8)
                             .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
                 }
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+            )
             .frame(height: size.previewHeight)
-            .clipped()
+            .padding(.top, 7)
+            .padding(.horizontal, 7)
 
             // Footer metadata & quick action buttons
             HStack(spacing: 6) {
@@ -190,30 +198,31 @@ public struct ThumbnailCardView: View {
                         onActionButton(.moveToTrash)
                     }
                 }
+                .fixedSize()
+                .layoutPriority(1)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(.regularMaterial)
 
             // Subtle auto-hide countdown bar
             if showTimerBar && !model.isPinned {
                 GeometryReader { geo in
-                    Rectangle()
-                        .fill(Color.accentColor.opacity(0.82))
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.85))
                         .frame(width: max(0, geo.size.width * model.remainingFraction))
                 }
                 .frame(height: 2.5)
-                .background(Color.primary.opacity(0.08))
+                .background(Color.primary.opacity(0.10), in: Capsule())
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
             }
         }
         .frame(width: size.cardWidth)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .fixedSize(horizontal: false, vertical: true)
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
         )
-        .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
-        .padding(8) // Breathing room for drop shadow inside borderless panel
         .animation(.easeInOut(duration: 0.16), value: model.isHovered)
         .animation(.easeInOut(duration: 0.16), value: model.toastText)
     }
@@ -227,10 +236,14 @@ private struct FooterMiniButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.84))
                 .frame(width: 22, height: 22)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .background(Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                )
         }
         .buttonStyle(.plain)
         .help(help)

@@ -141,8 +141,56 @@ SWIFT_ICON
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 rm -rf "$ICONSET_DIR"
 
-# Ad-hoc sign so macOS TCC remembers Screen Recording permission across launches
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Sign with a stable certificate (using a dedicated local keychain when needed)
+# so macOS TCC preserves Screen Recording approval across rebuilds.
+SIGN_KEYCHAIN="$HOME/.config/screenshotter/signing.keychain-db"
+SIGN_PASS_FILE="$HOME/.config/screenshotter/signing.pass"
+
+find_local_dev_hash() {
+  security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null \
+    | sed -En 's/^[[:space:]]*[0-9]+\) ([0-9A-Fa-f]{40}) "Screenshotter Dev".*/\1/p' \
+    | head -n 1 || true
+}
+
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  echo "Signing with identity: ${CODESIGN_IDENTITY}"
+  codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+else
+  VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  DEV_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | sed -En 's/.*"((Apple Development|Developer ID Application):[^"]*)".*/\1/p' | head -n 1 || true)"
+  if [[ -z "$DEV_IDENTITY" ]] && printf '%s\n' "$VALID_IDENTITIES" | grep -q '"Screenshotter Dev"'; then
+    DEV_IDENTITY="Screenshotter Dev"
+  fi
+
+  if [[ -n "$DEV_IDENTITY" ]]; then
+    echo "Signing with identity: ${DEV_IDENTITY}"
+    codesign --force --deep --sign "$DEV_IDENTITY" "$APP_BUNDLE"
+  else
+    if [[ ! -f "$SIGN_KEYCHAIN" || ! -f "$SIGN_PASS_FILE" ]]; then
+      "$ROOT_DIR/scripts/setup_signing_cert.sh"
+    else
+      KC_PASS="$(cat "$SIGN_PASS_FILE")"
+      security unlock-keychain -p "$KC_PASS" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+      if [[ -z "$(find_local_dev_hash)" ]]; then
+        "$ROOT_DIR/scripts/setup_signing_cert.sh"
+      fi
+    fi
+
+    KC_PASS="$(cat "$SIGN_PASS_FILE")"
+    security unlock-keychain -p "$KC_PASS" "$SIGN_KEYCHAIN" >/dev/null 2>&1
+    SIGN_IDENTITY="$(find_local_dev_hash)"
+
+    if [[ -n "$SIGN_IDENTITY" ]]; then
+      echo "Signing with local certificate 'Screenshotter Dev' (${SIGN_IDENTITY})"
+      codesign --force --deep --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    else
+      echo "Signing with identity: -"
+      codesign --force --deep --sign - "$APP_BUNDLE"
+    fi
+  fi
+fi
+
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "Built app bundle: $APP_BUNDLE"
 echo "Run with: open \"$APP_BUNDLE\""

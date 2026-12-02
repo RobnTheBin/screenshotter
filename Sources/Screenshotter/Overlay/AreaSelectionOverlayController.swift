@@ -5,6 +5,10 @@ import ScreenshotterCore
 private final class KeyableOverlayWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 public enum AreaSelectionOutcome: Sendable {
@@ -32,18 +36,22 @@ public final class AreaSelectionOverlayController {
         dismiss()
 
         let overlayWindow = KeyableOverlayWindow(
-            contentRect: screen.frame,
+            contentRect: CGRect(origin: .zero, size: screen.frame.size),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false,
             screen: screen
         )
-        overlayWindow.setFrame(screen.frame, display: true)
+        overlayWindow.setFrame(screen.frame, display: false)
         overlayWindow.isOpaque = true
         overlayWindow.backgroundColor = .black
         overlayWindow.hasShadow = false
+        overlayWindow.animationBehavior = .none
+        overlayWindow.isMovable = false
+        overlayWindow.hidesOnDeactivate = false
+        overlayWindow.sharingType = .none
         overlayWindow.level = .screenSaver
-        overlayWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        overlayWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         overlayWindow.ignoresMouseEvents = false
         overlayWindow.acceptsMouseMovedEvents = true
         overlayWindow.isReleasedWhenClosed = false
@@ -82,14 +90,20 @@ public final class AreaSelectionOverlayController {
 
         overlayWindow.contentView = selectionView
         self.window = overlayWindow
+        overlayWindow.displayIfNeeded()
 
-        NSApp.activate(ignoringOtherApps: true)
-        overlayWindow.makeKeyAndOrderFront(nil)
-        overlayWindow.makeFirstResponder(selectionView)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            overlayWindow.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+            overlayWindow.makeKeyAndOrderFront(nil)
+            overlayWindow.makeFirstResponder(selectionView)
+        }
         NSCursor.crosshair.set()
     }
 
     public func dismiss() {
+        window?.animationBehavior = .none
         window?.orderOut(nil)
         window?.close()
         window = nil

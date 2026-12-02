@@ -56,7 +56,8 @@ public struct CaptureStorageManager: Sendable {
         baseFolder: URL,
         kind: CaptureKind,
         date: Date = Date(),
-        format: MonthFolderFormat = .yearDashMonth
+        format: MonthFolderFormat = .yearDashMonth,
+        fileExtensionOverride: String? = nil
     ) throws -> URL {
         let directory = monthFolderURL(baseFolder: baseFolder, date: date, format: format)
         do {
@@ -72,7 +73,7 @@ public struct CaptureStorageManager: Sendable {
         let timestamp = tsFormatter.string(from: date)
 
         let baseName = "\(kind.filenamePrefix)_\(timestamp)"
-        let ext = kind.fileExtension
+        let ext = fileExtensionOverride ?? kind.fileExtension
 
         var candidate = directory.appendingPathComponent("\(baseName).\(ext)")
         var suffix = 2

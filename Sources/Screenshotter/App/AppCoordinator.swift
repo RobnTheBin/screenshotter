@@ -19,6 +19,7 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var recentCaptures: [CaptureItem] = []
     @Published public private(set) var hasScreenPermission: Bool = false
     @Published public private(set) var isRecording: Bool = false
+    @Published public private(set) var activeBackgroundExports: Int = 0
 
     public var onDismissPopover: (() -> Void)?
     public var onRecordingStateChanged: ((Bool) -> Void)?
@@ -218,28 +219,47 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
-        Task { @MainActor in
+        recordingOverlayController.dismiss()
+        isRecording = false
+        onRecordingStateChanged?(false)
+
+        let pendingExport: PendingRecordingExport
+        do {
+            pendingExport = try recordingEngine.detachForBackgroundFinalization()
+        } catch {
+            handleCaptureError(error)
+            return
+        }
+
+        activeBackgroundExports += 1
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let item = try await recordingEngine.finalizeRecording()
-                recordingOverlayController.dismiss()
-                isRecording = false
-                onRecordingStateChanged?(false)
-                handleCompletedCapture(item: item, previewCGImage: nil)
+                let item = try await pendingExport.finish()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.activeBackgroundExports = max(0, self.activeBackgroundExports - 1)
+                    self.handleCompletedCapture(item: item, previewCGImage: nil)
+                }
             } catch {
-                recordingOverlayController.dismiss()
-                isRecording = false
-                onRecordingStateChanged?(false)
-                handleCaptureError(error)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.activeBackgroundExports = max(0, self.activeBackgroundExports - 1)
+                    self.handleCaptureError(error)
+                }
             }
         }
     }
 
     public func cancelActiveRecording() {
-        Task { @MainActor in
-            await recordingEngine.cancelRecording()
-            recordingOverlayController.dismiss()
-            isRecording = false
-            onRecordingStateChanged?(false)
+        recordingOverlayController.dismiss()
+        isRecording = false
+        onRecordingStateChanged?(false)
+
+        guard let cleanup = recordingEngine.detachForBackgroundCancellation() else {
+            return
+        }
+        Task.detached(priority: .utility) {
+            await cleanup()
         }
     }
 
@@ -284,12 +304,16 @@ public final class AppCoordinator: ObservableObject {
             pasteboard.writeObjects([pbItem])
 
         case .gif:
-            let pbItem = NSPasteboardItem()
-            pbItem.setString(item.fileURL.absoluteString, forType: .fileURL)
-            if let data = try? Data(contentsOf: item.fileURL) {
-                pbItem.setData(data, forType: NSPasteboard.PasteboardType(UTType.gif.identifier))
+            if item.fileURL.pathExtension.lowercased() == "heics" {
+                pasteboard.writeObjects([item.fileURL as NSURL])
+            } else {
+                let pbItem = NSPasteboardItem()
+                pbItem.setString(item.fileURL.absoluteString, forType: .fileURL)
+                if let data = try? Data(contentsOf: item.fileURL) {
+                    pbItem.setData(data, forType: NSPasteboard.PasteboardType(UTType.gif.identifier))
+                }
+                pasteboard.writeObjects([pbItem])
             }
-            pasteboard.writeObjects([pbItem])
 
         case .video:
             pasteboard.writeObjects([item.fileURL as NSURL])

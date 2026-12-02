@@ -35,10 +35,27 @@ private enum ResizeHandle: CaseIterable {
 
 private enum DragMode {
     case none
-    case creatingSelection(origin: CGPoint)
+    case creatingSelection(origin: CGPoint, canCancelOnClick: Bool)
+    case pendingOutsideClickOrReselect(origin: CGPoint)
     case movingSelection(startMouse: CGPoint, originalRect: CGRect)
     case resizingSelection(handle: ResizeHandle, startMouse: CGPoint, originalRect: CGRect)
-    case drawingAnnotation
+    case drawingAnnotation(startedOutsideSelection: Bool)
+    case movingAnnotations(
+        ids: Set<UUID>,
+        clickedID: UUID,
+        narrowOnSimpleClick: Bool,
+        startMouse: CGPoint,
+        originalItems: [UUID: AnnotationItem],
+        didMutate: Bool
+    )
+    case editingAnnotationHandle(id: UUID, handle: AnnotationHandle, originalItem: AnnotationItem, didMutate: Bool)
+    case transformingAnnotationGroup(
+        ids: Set<UUID>,
+        handle: AnnotationHandle,
+        originalBounds: CGRect,
+        originalItems: [UUID: AnnotationItem],
+        didMutate: Bool
+    )
 }
 
 @MainActor
@@ -50,13 +67,17 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     private var toolbarHostingView: NSHostingView<AnnotationToolbarView>?
     private var activeTextField: NSTextField?
     private var activeTextOrigin: CGPoint = .zero
+    private var editingExistingTextID: UUID?
 
     private var selectionRect: CGRect?
     private var hasCommittedSelection = false
     private var dragMode: DragMode = .none
 
     private var annotations: [AnnotationItem] = []
-    private var redoStack: [AnnotationItem] = []
+    private var undoSnapshots: [[AnnotationItem]] = []
+    private var redoSnapshots: [[AnnotationItem]] = []
+    private var selectedAnnotationIDs: Set<UUID> = []
+    private var strokeEditUndoSnapshot: [AnnotationItem]?
     private var inProgressAnnotation: AnnotationItem?
     private var nextStepNumber: Int = 1
 
@@ -81,14 +102,32 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func setupToolbar() {
-        toolbarModel.onSelectTool = { [weak self] _ in
-            self?.commitActiveTextFieldIfNeeded()
-            self?.updateCursor(for: self?.currentMousePoint ?? .zero)
+        toolbarModel.onSelectTool = { [weak self] tool in
+            self?.selectOrToggleTool(tool)
+        }
+        toolbarModel.onSelectColor = { [weak self] color in
+            self?.applySelectedColorToSelectionIfNeeded(color)
+        }
+        toolbarModel.onStrokeWidthChanged = { [weak self] width in
+            self?.applyStrokeWidthToSelectionIfNeeded(width)
+        }
+        toolbarModel.onStrokeEditingChanged = { [weak self] editing in
+            self?.handleStrokeEditingChanged(editing)
+        }
+        toolbarModel.onStrokePreviewChanged = { [weak self] in
             self?.needsDisplay = true
         }
         toolbarModel.onUndo = { [weak self] in self?.undoAnnotation() }
         toolbarModel.onRedo = { [weak self] in self?.redoAnnotation() }
         toolbarModel.onClear = { [weak self] in self?.clearAnnotations() }
+        toolbarModel.onDeleteOrClear = { [weak self] in
+            guard let self else { return }
+            if !self.selectedAnnotationIDs.isEmpty {
+                self.deleteSelectedAnnotations()
+            } else {
+                self.clearAnnotations()
+            }
+        }
         toolbarModel.onStartGif = { [weak self] in self?.triggerRecording(.gif) }
         toolbarModel.onStartVideo = { [weak self] in self?.triggerRecording(.video) }
         toolbarModel.onConfirm = { [weak self] in self?.confirmScreenshot() }
@@ -139,17 +178,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         }
         ctx.restoreGState()
 
-        // 3. Draw crosshair before a selection exists.
-        if !hasCommittedSelection && selectionRect == nil {
-            drawCrosshair(at: currentMousePoint, in: ctx)
-            drawInitialPromptPill(in: ctx)
-            return
-        }
-
-        // 4. Draw committed + in-progress annotations clipped to the selection rectangle.
-        if let rect = selectionRect, rect.width >= 1, rect.height >= 1 {
-            ctx.saveGState()
-            ctx.clip(to: rect)
+        // 3. Draw committed + in-progress annotations across the entire overlay (even outside the selection).
+        if !annotations.isEmpty || inProgressAnnotation != nil {
             renderer.draw(
                 annotations: annotations,
                 in: ctx,
@@ -164,10 +194,33 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                     backdropPointSize: bounds.size
                 )
             }
-            ctx.restoreGState()
+        }
 
-            // 5. Crisp selection border + handles + live dimensions badge.
+        // 4. Draw crosshair before a selection exists.
+        if !hasCommittedSelection && selectionRect == nil {
+            drawCrosshair(at: currentMousePoint, in: ctx)
+            drawInitialPromptPill(in: ctx)
+            return
+        }
+
+        // 5. Crisp selection border + handles + live dimensions badge.
+        if let rect = selectionRect, rect.width >= 1, rect.height >= 1 {
             drawSelectionChrome(rect: rect, in: ctx)
+        }
+
+        // 6. Selected annotation handles & group transform outline in Select / Edit mode.
+        if toolbarModel.selectedTool == .select && !selectedAnnotationIDs.isEmpty {
+            let selected = selectedAnnotations()
+            if selected.count == 1, let single = selected.first {
+                drawSelectedAnnotationChrome(item: single, in: ctx)
+            } else if selected.count > 1, let groupRect = selectedGroupBounds() {
+                drawMultiSelectedAnnotationsChrome(items: selected, groupRect: groupRect, in: ctx)
+            }
+        }
+
+        // 7. Live 1:1 stroke size preview pill while dragging the stroke slider.
+        if toolbarModel.isAdjustingStroke {
+            drawStrokePreviewOverlay(in: ctx)
         }
     }
 
@@ -284,6 +337,136 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
     }
 
+    private func drawStrokePreviewOverlay(in ctx: CGContext) {
+        let lineWidth = toolbarModel.lineWidth
+        let color = toolbarModel.selectedColor
+        let tool = toolbarModel.selectedTool
+
+        let sampleHeight: CGFloat
+        switch tool {
+        case .highlighter:
+            sampleHeight = max(14.0, lineWidth * 4.5)
+        case .text:
+            sampleHeight = max(16.0, lineWidth * 5.2) * 1.2
+        case .step:
+            sampleHeight = max(13.0, lineWidth * 3.8) * 2.0
+        default:
+            sampleHeight = max(24.0, lineWidth + 16.0)
+        }
+
+        let pillWidth: CGFloat = 224.0
+        let pillHeight = max(56.0, sampleHeight + 24.0)
+        let margin: CGFloat = 12.0
+
+        let anchorFrame: CGRect
+        if let toolbar = toolbarHostingView, !toolbar.isHidden {
+            anchorFrame = toolbar.frame
+        } else {
+            anchorFrame = selectionRect ?? bounds
+        }
+
+        let pillX = max(margin, min(bounds.width - pillWidth - margin, anchorFrame.midX - pillWidth / 2))
+        let yAbove = anchorFrame.minY - pillHeight - 10
+        let yBelow = anchorFrame.maxY + 10
+        let pillY: CGFloat
+        if yAbove >= margin {
+            pillY = yAbove
+        } else if yBelow + pillHeight <= bounds.height - margin {
+            pillY = yBelow
+        } else {
+            pillY = margin
+        }
+
+        let pillRect = CGRect(x: pillX.rounded(), y: pillY.rounded(), width: pillWidth, height: pillHeight)
+
+        ctx.saveGState()
+        let path = CGPath(roundedRect: pillRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
+        ctx.setFillColor(NSColor(white: 0.08, alpha: 0.90).cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.20).cgColor)
+        ctx.setLineWidth(1)
+        ctx.addPath(path)
+        ctx.strokePath()
+
+        let sampleLeft = pillRect.minX + 18
+        let sampleRight = pillRect.maxX - 74
+        let sampleMidX = (sampleLeft + sampleRight) * 0.5
+        let midY = pillRect.midY
+
+        switch tool {
+        case .highlighter:
+            let preview = AnnotationItem(
+                tool: .highlighter,
+                color: color,
+                lineWidth: lineWidth,
+                points: [CGPoint(x: sampleLeft + 8, y: midY), CGPoint(x: sampleRight - 8, y: midY)]
+            )
+            renderer.draw(item: preview, in: ctx)
+
+        case .text:
+            let fontSize = max(16.0, lineWidth * 5.2)
+            let preview = AnnotationItem(
+                tool: .text,
+                color: color,
+                lineWidth: lineWidth,
+                start: CGPoint(x: sampleLeft, y: midY - fontSize * 0.62),
+                text: "Aa",
+                fontSize: fontSize
+            )
+            renderer.draw(item: preview, in: ctx)
+
+        case .step:
+            let preview = AnnotationItem(
+                tool: .step,
+                color: color,
+                lineWidth: lineWidth,
+                start: CGPoint(x: sampleMidX, y: midY),
+                stepNumber: 1
+            )
+            renderer.draw(item: preview, in: ctx)
+
+        case .arrow:
+            let preview = AnnotationItem(
+                tool: .arrow,
+                color: color,
+                lineWidth: lineWidth,
+                start: CGPoint(x: sampleLeft, y: midY + 5),
+                end: CGPoint(x: sampleRight, y: midY - 5)
+            )
+            renderer.draw(item: preview, in: ctx)
+
+        default:
+            let pts: [CGPoint] = [
+                CGPoint(x: sampleLeft, y: midY + 4),
+                CGPoint(x: sampleLeft + (sampleRight - sampleLeft) * 0.33, y: midY - 7),
+                CGPoint(x: sampleLeft + (sampleRight - sampleLeft) * 0.66, y: midY + 7),
+                CGPoint(x: sampleRight, y: midY - 4)
+            ]
+            let preview = AnnotationItem(
+                tool: .freehand,
+                color: color,
+                lineWidth: lineWidth,
+                points: pts
+            )
+            renderer.draw(item: preview, in: ctx)
+        }
+
+        let readout = String(format: "%.1f pt", lineWidth) as NSString
+        let readoutAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.92)
+        ]
+        let readoutSize = readout.size(withAttributes: readoutAttrs)
+        readout.draw(
+            at: CGPoint(x: pillRect.maxX - 16 - readoutSize.width, y: pillRect.midY - readoutSize.height / 2),
+            withAttributes: readoutAttrs
+        )
+
+        ctx.restoreGState()
+    }
+
     // MARK: - Toolbar Layout
 
     private func positionToolbar() {
@@ -314,10 +497,160 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         toolbarHostingView.frame = CGRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
     }
 
+    private func drawSelectedAnnotationChrome(item: AnnotationItem, in ctx: CGContext) {
+        ctx.saveGState()
+        let accent = NSColor.controlAccentColor.cgColor
+
+        switch item.tool {
+        case .arrow, .line:
+            ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.25)
+            ctx.setLineDash(phase: 0, lengths: [4, 4])
+            ctx.beginPath()
+            ctx.move(to: item.start.cgPoint)
+            ctx.addLine(to: item.end.cgPoint)
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+
+        case .rectangle, .circle, .blur:
+            let box = item.boundingRect.insetBy(dx: -3, dy: -3)
+            ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(1.25)
+            ctx.setLineDash(phase: 0, lengths: [5, 4])
+            ctx.stroke(box)
+            ctx.setLineDash(phase: 0, lengths: [])
+
+        case .freehand, .highlighter, .text, .step:
+            let boundsRect = item.visualBounds(textSizeProvider: { [weak self] text, size in
+                self?.measureTextSize(text, fontSize: size) ?? .zero
+            }).insetBy(dx: -6, dy: -6)
+            let path = CGPath(roundedRect: boundsRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.65).cgColor)
+            ctx.setLineWidth(2.2)
+            ctx.setLineDash(phase: 0, lengths: [5, 4])
+            ctx.addPath(path)
+            ctx.strokePath()
+
+            ctx.setStrokeColor(accent)
+            ctx.setLineWidth(1.25)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+
+        case .select:
+            break
+        }
+
+        let handleRadius: CGFloat = 5.5
+        for handle in item.editableHandles {
+            let p = item.handlePoint(for: handle)
+            let handleRect = CGRect(
+                x: p.x - handleRadius,
+                y: p.y - handleRadius,
+                width: handleRadius * 2,
+                height: handleRadius * 2
+            )
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: handleRect)
+            ctx.setStrokeColor(accent)
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: handleRect)
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawMultiSelectedAnnotationsChrome(items: [AnnotationItem], groupRect: CGRect, in ctx: CGContext) {
+        ctx.saveGState()
+        let accent = NSColor.controlAccentColor.cgColor
+
+        for item in items {
+            let itemBounds = item.visualBounds(textSizeProvider: { [weak self] text, size in
+                self?.measureTextSize(text, fontSize: size) ?? .zero
+            }).insetBy(dx: -3, dy: -3)
+            let itemPath = CGPath(roundedRect: itemBounds, cornerWidth: 5, cornerHeight: 5, transform: nil)
+            ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor)
+            ctx.setLineWidth(1.1)
+            ctx.setLineDash(phase: 0, lengths: [3, 3])
+            ctx.addPath(itemPath)
+            ctx.strokePath()
+        }
+
+        let padded = groupRect.insetBy(dx: -6, dy: -6)
+        let groupPath = CGPath(roundedRect: padded, cornerWidth: 6, cornerHeight: 6, transform: nil)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.70).cgColor)
+        ctx.setLineWidth(2.4)
+        ctx.setLineDash(phase: 0, lengths: [5, 4])
+        ctx.addPath(groupPath)
+        ctx.strokePath()
+
+        ctx.setStrokeColor(accent)
+        ctx.setLineWidth(1.35)
+        ctx.addPath(groupPath)
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+
+        let corners = [
+            CGPoint(x: padded.minX, y: padded.minY),
+            CGPoint(x: padded.maxX, y: padded.minY),
+            CGPoint(x: padded.minX, y: padded.maxY),
+            CGPoint(x: padded.maxX, y: padded.maxY)
+        ]
+        let handleRadius: CGFloat = 5.5
+        for p in corners {
+            let handleRect = CGRect(
+                x: p.x - handleRadius,
+                y: p.y - handleRadius,
+                width: handleRadius * 2,
+                height: handleRadius * 2
+            )
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: handleRect)
+            ctx.setStrokeColor(accent)
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: handleRect)
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func selectedAnnotations() -> [AnnotationItem] {
+        annotations.filter { selectedAnnotationIDs.contains($0.id) }
+    }
+
+    private func selectedGroupBounds() -> CGRect? {
+        let items = selectedAnnotations()
+        guard !items.isEmpty else { return nil }
+        return AnnotationItem.groupBounds(of: items) { [weak self] text, size in
+            self?.measureTextSize(text, fontSize: size) ?? .zero
+        }
+    }
+
+    private func hitTestGroupHandle(at point: CGPoint, in groupRect: CGRect, tolerance: CGFloat = 10.0) -> AnnotationHandle? {
+        let padded = groupRect.insetBy(dx: -6, dy: -6)
+        let corners: [(AnnotationHandle, CGPoint)] = [
+            (.topLeft, CGPoint(x: padded.minX, y: padded.minY)),
+            (.topRight, CGPoint(x: padded.maxX, y: padded.minY)),
+            (.bottomLeft, CGPoint(x: padded.minX, y: padded.maxY)),
+            (.bottomRight, CGPoint(x: padded.maxX, y: padded.maxY))
+        ]
+        var best: AnnotationHandle?
+        var bestDist = tolerance
+        for (handle, cornerPoint) in corners {
+            let d = hypot(point.x - cornerPoint.x, point.y - cornerPoint.y)
+            if d <= bestDist {
+                bestDist = d
+                best = handle
+            }
+        }
+        return best
+    }
+
     private func syncToolbarState() {
-        toolbarModel.canUndo = !annotations.isEmpty
-        toolbarModel.canRedo = !redoStack.isEmpty
+        toolbarModel.canUndo = !undoSnapshots.isEmpty
+        toolbarModel.canRedo = !redoSnapshots.isEmpty
         toolbarModel.hasAnnotations = !annotations.isEmpty
+        toolbarModel.selectedAnnotationCount = selectedAnnotationIDs.count
     }
 
     // MARK: - Mouse Handling
@@ -331,9 +664,34 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func updateCursor(for point: CGPoint) {
+        if let toolbar = toolbarHostingView, !toolbar.isHidden, toolbar.frame.contains(point) {
+            NSCursor.arrow.set()
+            return
+        }
+
         guard hasCommittedSelection, let rect = selectionRect else {
             NSCursor.crosshair.set()
             return
+        }
+
+        if toolbarModel.selectedTool == .select {
+            let selected = selectedAnnotations()
+            if selected.count == 1,
+               let single = selected.first,
+               single.hitTestHandle(at: point) != nil {
+                NSCursor.crosshair.set()
+                return
+            }
+            if selected.count > 1,
+               let groupRect = selectedGroupBounds(),
+               hitTestGroupHandle(at: point, in: groupRect) != nil {
+                NSCursor.crosshair.set()
+                return
+            }
+            if hitTestAnnotation(at: point) != nil {
+                NSCursor.pointingHand.set()
+                return
+            }
         }
 
         if let handle = hitTestHandle(at: point, in: rect) {
@@ -341,17 +699,17 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             return
         }
 
-        if rect.contains(point) {
-            switch toolbarModel.selectedTool {
-            case .select:
+        switch toolbarModel.selectedTool {
+        case .select:
+            if rect.contains(point) {
                 NSCursor.openHand.set()
-            case .text:
-                NSCursor.iBeam.set()
-            default:
-                NSCursor.crosshair.set()
+            } else {
+                NSCursor.arrow.set()
             }
-        } else {
-            NSCursor.arrow.set()
+        case .text:
+            NSCursor.iBeam.set()
+        default:
+            NSCursor.crosshair.set()
         }
     }
 
@@ -364,6 +722,30 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             }
         }
         return nil
+    }
+
+    private func measureTextSize(_ text: String, fontSize: Double) -> CGSize {
+        let effective = max(12.0, fontSize)
+        let lines = text.components(separatedBy: .newlines)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: effective, weight: .semibold)
+        ]
+        var maxWidth: CGFloat = 20
+        for line in lines {
+            let w = (line as NSString).size(withAttributes: attrs).width
+            maxWidth = max(maxWidth, w)
+        }
+        let lineHeight = effective * 1.28
+        let totalHeight = CGFloat(max(1, lines.count)) * lineHeight
+        return CGSize(width: maxWidth, height: totalHeight)
+    }
+
+    private func hitTestAnnotation(at point: CGPoint) -> AnnotationItem? {
+        annotations.reversed().first { item in
+            item.hitTest(point: point) { [weak self] text, fontSize in
+                self?.measureTextSize(text, fontSize: fontSize) ?? .zero
+            }
+        }
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -383,42 +765,151 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
         if !hasCommittedSelection {
             selectionRect = CGRect(origin: point, size: .zero)
-            dragMode = .creatingSelection(origin: point)
+            dragMode = .creatingSelection(origin: point, canCancelOnClick: true)
             needsDisplay = true
             return
         }
 
         guard let rect = selectionRect else { return }
 
-        // Always allow adjusting the rectangle by grabbing any of the 8 resize handles.
+        // If Select / Edit tool is active: edit annotation/group handles, select/multi-select/move annotations,
+        // resize/move selection area, or single-click outside to exit / drag outside to reselect.
+        if toolbarModel.selectedTool == .select {
+            let selected = selectedAnnotations()
+            if selected.count == 1,
+               let single = selected.first,
+               let annotationHandle = single.hitTestHandle(at: point) {
+                dragMode = .editingAnnotationHandle(
+                    id: single.id,
+                    handle: annotationHandle,
+                    originalItem: single,
+                    didMutate: false
+                )
+                return
+            }
+
+            if selected.count > 1,
+               let groupRect = selectedGroupBounds(),
+               let groupHandle = hitTestGroupHandle(at: point, in: groupRect) {
+                let originals = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0) })
+                dragMode = .transformingAnnotationGroup(
+                    ids: selectedAnnotationIDs,
+                    handle: groupHandle,
+                    originalBounds: groupRect,
+                    originalItems: originals,
+                    didMutate: false
+                )
+                return
+            }
+
+            let shiftHeld = event.modifierFlags.contains(.shift)
+
+            if let hit = hitTestAnnotation(at: point) {
+                if shiftHeld {
+                    if selectedAnnotationIDs.contains(hit.id) {
+                        selectedAnnotationIDs.remove(hit.id)
+                        syncToolbarState()
+                        needsDisplay = true
+                        dragMode = .none
+                        return
+                    } else {
+                        selectedAnnotationIDs.insert(hit.id)
+                        toolbarModel.selectedColor = hit.color
+                        toolbarModel.lineWidth = hit.lineWidth
+                        syncToolbarState()
+                        needsDisplay = true
+                        let currentSelected = selectedAnnotations()
+                        let originals = Dictionary(uniqueKeysWithValues: currentSelected.map { ($0.id, $0) })
+                        NSCursor.closedHand.set()
+                        dragMode = .movingAnnotations(
+                            ids: selectedAnnotationIDs,
+                            clickedID: hit.id,
+                            narrowOnSimpleClick: false,
+                            startMouse: point,
+                            originalItems: originals,
+                            didMutate: false
+                        )
+                        return
+                    }
+                } else if selectedAnnotationIDs.contains(hit.id) && selectedAnnotationIDs.count > 1 {
+                    let originals = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0) })
+                    NSCursor.closedHand.set()
+                    dragMode = .movingAnnotations(
+                        ids: selectedAnnotationIDs,
+                        clickedID: hit.id,
+                        narrowOnSimpleClick: true,
+                        startMouse: point,
+                        originalItems: originals,
+                        didMutate: false
+                    )
+                    return
+                } else {
+                    selectedAnnotationIDs = [hit.id]
+                    toolbarModel.selectedColor = hit.color
+                    toolbarModel.lineWidth = hit.lineWidth
+                    syncToolbarState()
+                    needsDisplay = true
+
+                    if event.clickCount == 2 && hit.tool == .text {
+                        beginTextEntry(at: hit.start.cgPoint, editingItem: hit)
+                    } else {
+                        NSCursor.closedHand.set()
+                        dragMode = .movingAnnotations(
+                            ids: [hit.id],
+                            clickedID: hit.id,
+                            narrowOnSimpleClick: false,
+                            startMouse: point,
+                            originalItems: [hit.id: hit],
+                            didMutate: false
+                        )
+                    }
+                    return
+                }
+            }
+
+            if shiftHeld {
+                return
+            }
+
+            if !selectedAnnotationIDs.isEmpty {
+                selectedAnnotationIDs.removeAll()
+                syncToolbarState()
+                needsDisplay = true
+            }
+
+            if let handle = hitTestHandle(at: point, in: rect) {
+                dragMode = .resizingSelection(handle: handle, startMouse: point, originalRect: rect)
+                return
+            }
+
+            if rect.contains(point) {
+                NSCursor.closedHand.set()
+                dragMode = .movingSelection(startMouse: point, originalRect: rect)
+            } else {
+                dragMode = .pendingOutsideClickOrReselect(origin: point)
+            }
+            return
+        }
+
+        // Always allow adjusting the selection rectangle by grabbing any of the 8 resize handles.
         if let handle = hitTestHandle(at: point, in: rect) {
             dragMode = .resizingSelection(handle: handle, startMouse: point, originalRect: rect)
             return
         }
 
-        // If Select tool is active: move inside selection, or start fresh selection outside.
-        if toolbarModel.selectedTool == .select {
-            if rect.contains(point) {
-                NSCursor.closedHand.set()
-                dragMode = .movingSelection(startMouse: point, originalRect: rect)
-            } else {
-                // Re-draw selection if clicking outside while in Select mode
-                selectionRect = CGRect(origin: point, size: .zero)
-                hasCommittedSelection = false
-                toolbarHostingView?.isHidden = true
-                dragMode = .creatingSelection(origin: point)
-                needsDisplay = true
-            }
-            return
+        if !selectedAnnotationIDs.isEmpty {
+            selectedAnnotationIDs.removeAll()
+            syncToolbarState()
         }
 
-        // Annotation tools work inside the selection rectangle.
-        guard rect.contains(point) else { return }
+        let startedOutsideSelection = !rect.contains(point)
 
+        // Annotation tools work anywhere across the overlay (inside or outside the selection rectangle).
         switch toolbarModel.selectedTool {
         case .text:
             beginTextEntry(at: point)
         case .step:
+            pushUndoSnapshot(annotations)
             let item = AnnotationItem(
                 tool: .step,
                 color: toolbarModel.selectedColor,
@@ -429,7 +920,6 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             )
             nextStepNumber += 1
             annotations.append(item)
-            redoStack.removeAll()
             syncToolbarState()
             needsDisplay = true
         case .freehand, .highlighter:
@@ -441,7 +931,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 end: point,
                 points: [point]
             )
-            dragMode = .drawingAnnotation
+            dragMode = .drawingAnnotation(startedOutsideSelection: startedOutsideSelection)
             needsDisplay = true
         case .arrow, .rectangle, .circle, .line, .blur:
             inProgressAnnotation = AnnotationItem(
@@ -451,7 +941,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 start: point,
                 end: point
             )
-            dragMode = .drawingAnnotation
+            dragMode = .drawingAnnotation(startedOutsideSelection: startedOutsideSelection)
             needsDisplay = true
         case .select:
             break
@@ -466,7 +956,21 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         case .none:
             break
 
-        case .creatingSelection(let origin):
+        case .pendingOutsideClickOrReselect(let origin):
+            guard hypot(point.x - origin.x, point.y - origin.y) >= 6 else { return }
+            selectedAnnotationIDs.removeAll()
+            hasCommittedSelection = false
+            toolbarHostingView?.isHidden = true
+            let minX = min(origin.x, point.x)
+            let minY = min(origin.y, point.y)
+            let maxX = max(origin.x, point.x)
+            let maxY = max(origin.y, point.y)
+            selectionRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            dragMode = .creatingSelection(origin: origin, canCancelOnClick: false)
+            syncToolbarState()
+            needsDisplay = true
+
+        case .creatingSelection(let origin, _):
             let minX = min(origin.x, point.x)
             let minY = min(origin.y, point.y)
             let maxX = max(origin.x, point.x)
@@ -507,6 +1011,82 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             }
             inProgressAnnotation = draft
             needsDisplay = true
+
+        case .movingAnnotations(let ids, let clickedID, let narrowOnSimpleClick, let startMouse, let originalItems, let didMutate):
+            let dx = point.x - startMouse.x
+            let dy = point.y - startMouse.y
+            if !didMutate && hypot(dx, dy) < 2 {
+                return
+            }
+            if !didMutate {
+                pushUndoSnapshot(annotations)
+            }
+            for idx in annotations.indices where ids.contains(annotations[idx].id) {
+                if let orig = originalItems[annotations[idx].id] {
+                    var updated = orig
+                    updated.translate(dx: dx, dy: dy)
+                    annotations[idx] = updated
+                }
+            }
+            dragMode = .movingAnnotations(
+                ids: ids,
+                clickedID: clickedID,
+                narrowOnSimpleClick: narrowOnSimpleClick,
+                startMouse: startMouse,
+                originalItems: originalItems,
+                didMutate: true
+            )
+            needsDisplay = true
+
+        case .editingAnnotationHandle(let id, let handle, let originalItem, let didMutate):
+            guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+            if !didMutate {
+                pushUndoSnapshot(annotations)
+            }
+            var updated = originalItem
+            updated.applyHandleDrag(
+                handle: handle,
+                to: point,
+                original: originalItem,
+                shiftHeld: event.modifierFlags.contains(.shift)
+            )
+            annotations[idx] = updated
+            dragMode = .editingAnnotationHandle(id: id, handle: handle, originalItem: originalItem, didMutate: true)
+            needsDisplay = true
+
+        case .transformingAnnotationGroup(let ids, let handle, let originalBounds, let originalItems, let didMutate):
+            if !didMutate {
+                pushUndoSnapshot(annotations)
+            }
+            let unpaddedTarget: CGPoint
+            switch handle {
+            case .topLeft: unpaddedTarget = CGPoint(x: point.x + 6, y: point.y + 6)
+            case .topRight: unpaddedTarget = CGPoint(x: point.x - 6, y: point.y + 6)
+            case .bottomLeft: unpaddedTarget = CGPoint(x: point.x + 6, y: point.y - 6)
+            case .bottomRight: unpaddedTarget = CGPoint(x: point.x - 6, y: point.y - 6)
+            case .start, .end: unpaddedTarget = point
+            }
+            let newBounds = AnnotationItem.resizedGroupBounds(
+                from: originalBounds,
+                handle: handle,
+                to: unpaddedTarget,
+                shiftHeld: event.modifierFlags.contains(.shift)
+            )
+            for idx in annotations.indices where ids.contains(annotations[idx].id) {
+                if let orig = originalItems[annotations[idx].id] {
+                    var updated = orig
+                    updated.applyGroupTransform(from: originalBounds, to: newBounds, original: orig)
+                    annotations[idx] = updated
+                }
+            }
+            dragMode = .transformingAnnotationGroup(
+                ids: ids,
+                handle: handle,
+                originalBounds: originalBounds,
+                originalItems: originalItems,
+                didMutate: true
+            )
+            needsDisplay = true
         }
     }
 
@@ -517,22 +1097,30 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         }
 
         switch dragMode {
-        case .creatingSelection:
+        case .creatingSelection(_, let canCancelOnClick):
             if let rect = selectionRect, rect.width >= 6, rect.height >= 6 {
                 hasCommittedSelection = true
                 toolbarModel.statusMessage = nil
                 positionToolbar()
+                needsDisplay = true
+            } else if canCancelOnClick {
+                selectionRect = nil
+                hasCommittedSelection = false
+                onCancel?()
             } else {
                 selectionRect = nil
                 hasCommittedSelection = false
+                needsDisplay = true
             }
-            needsDisplay = true
+
+        case .pendingOutsideClickOrReselect:
+            onCancel?()
 
         case .movingSelection, .resizingSelection:
             positionToolbar()
             needsDisplay = true
 
-        case .drawingAnnotation:
+        case .drawingAnnotation(let startedOutsideSelection):
             if let draft = inProgressAnnotation {
                 let isSignificant: Bool
                 switch draft.tool {
@@ -542,12 +1130,36 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                     isSignificant = hypot(draft.end.x - draft.start.x, draft.end.y - draft.start.y) >= 3
                 }
                 if isSignificant {
+                    pushUndoSnapshot(annotations)
                     annotations.append(draft)
-                    redoStack.removeAll()
                     syncToolbarState()
+                } else if startedOutsideSelection {
+                    inProgressAnnotation = nil
+                    onCancel?()
+                    return
                 }
             }
             inProgressAnnotation = nil
+            needsDisplay = true
+
+        case .movingAnnotations(_, let clickedID, let narrowOnSimpleClick, _, _, let didMutate):
+            if !didMutate && narrowOnSimpleClick {
+                selectedAnnotationIDs = [clickedID]
+                if let item = annotations.first(where: { $0.id == clickedID }) {
+                    toolbarModel.selectedColor = item.color
+                    toolbarModel.lineWidth = item.lineWidth
+                }
+                syncToolbarState()
+            } else if didMutate {
+                syncToolbarState()
+            }
+            needsDisplay = true
+
+        case .editingAnnotationHandle(_, _, _, let didMutate),
+             .transformingAnnotationGroup(_, _, _, _, let didMutate):
+            if didMutate {
+                syncToolbarState()
+            }
             needsDisplay = true
 
         case .none:
@@ -575,7 +1187,7 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-        // Undo / Redo
+        // Undo / Redo / Select All
         if mods.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased() {
             if chars == "z" {
                 if mods.contains(.shift) {
@@ -583,6 +1195,13 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 } else {
                     undoAnnotation()
                 }
+                return
+            }
+            if chars == "a" && toolbarModel.selectedTool == .select && !annotations.isEmpty {
+                selectedAnnotationIDs = Set(annotations.map(\.id))
+                syncToolbarState()
+                updateCursor(for: currentMousePoint)
+                needsDisplay = true
                 return
             }
         }
@@ -593,15 +1212,45 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             return
         }
 
+        // Delete / Forward Delete removes all selected annotations.
+        if event.keyCode == 51 || event.keyCode == 117 {
+            if !selectedAnnotationIDs.isEmpty {
+                deleteSelectedAnnotations()
+                return
+            }
+        }
+
         // Enter / Return: confirm screenshot
         if event.keyCode == 36 || event.keyCode == 76 {
             confirmScreenshot()
             return
         }
 
-        // Arrow keys nudge selection rectangle (1pt, or 10pt with Shift)
+        // Arrow keys nudge selected annotations (or selection rectangle) by 1pt, or 10pt with Shift.
+        let step: CGFloat = mods.contains(.shift) ? 10 : 1
+        if toolbarModel.selectedTool == .select && !selectedAnnotationIDs.isEmpty {
+            var dx: CGFloat = 0
+            var dy: CGFloat = 0
+            var handledArrow = true
+            switch event.keyCode {
+            case 123: dx = -step // Left
+            case 124: dx = step  // Right
+            case 126: dy = -step // Up
+            case 125: dy = step  // Down
+            default: handledArrow = false
+            }
+            if handledArrow {
+                pushUndoSnapshot(annotations)
+                for idx in annotations.indices where selectedAnnotationIDs.contains(annotations[idx].id) {
+                    annotations[idx].translate(dx: dx, dy: dy)
+                }
+                syncToolbarState()
+                needsDisplay = true
+                return
+            }
+        }
+
         if hasCommittedSelection, let rect = selectionRect {
-            let step: CGFloat = mods.contains(.shift) ? 10 : 1
             var nudged = rect
             var handledArrow = true
             switch event.keyCode {
@@ -635,22 +1284,26 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // Drawing tool shortcuts: A, F, R, C, T, L, H, B, N, S
+        // Drawing tool shortcuts: A, F, R, C, T, L, H, B, N, S (re-pressing active tool toggles back to Select / Edit)
         if let tool = AnnotationTool.tool(forKey: keyChar) {
-            toolbarModel.selectedTool = tool
-            updateCursor(for: currentMousePoint)
-            needsDisplay = true
+            selectOrToggleTool(tool)
             return
         }
     }
 
     // MARK: - Inline Text Input
 
-    private func beginTextEntry(at point: CGPoint) {
+    private func beginTextEntry(at point: CGPoint, editingItem: AnnotationItem? = nil) {
         commitActiveTextFieldIfNeeded()
 
-        let fontSize = max(16.0, toolbarModel.lineWidth * 5.2)
-        let field = NSTextField(frame: CGRect(x: point.x, y: point.y - 4, width: 280, height: fontSize + 14))
+        let effectiveLineWidth = editingItem?.lineWidth ?? toolbarModel.lineWidth
+        let effectiveColor = editingItem?.color ?? toolbarModel.selectedColor
+        let fontSize = editingItem.map { max(16.0, $0.fontSize) } ?? max(16.0, effectiveLineWidth * 5.2)
+        let fieldWidth = min(280.0, max(140.0, bounds.width - 16.0))
+        let fieldHeight = fontSize + 14.0
+        let fieldX = max(8.0, min(point.x, bounds.width - fieldWidth - 8.0))
+        let fieldY = max(8.0, min(point.y - 4.0, bounds.height - fieldHeight - 8.0))
+        let field = NSTextField(frame: CGRect(x: fieldX, y: fieldY, width: fieldWidth, height: fieldHeight))
         field.isBordered = false
         field.drawsBackground = true
         field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
@@ -659,17 +1312,19 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
         field.textColor = NSColor(
-            red: toolbarModel.selectedColor.red,
-            green: toolbarModel.selectedColor.green,
-            blue: toolbarModel.selectedColor.blue,
+            red: effectiveColor.red,
+            green: effectiveColor.green,
+            blue: effectiveColor.blue,
             alpha: 1.0
         )
         field.placeholderString = "Type text… (Enter to place)"
+        field.stringValue = editingItem?.text ?? ""
         field.delegate = self
 
         addSubview(field)
+        editingExistingTextID = editingItem?.id
         activeTextField = field
-        activeTextOrigin = point
+        activeTextOrigin = CGPoint(x: fieldX, y: fieldY + 4.0)
         window?.makeFirstResponder(field)
     }
 
@@ -689,11 +1344,30 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         guard let field = activeTextField else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let fontSize = Double(field.font?.pointSize ?? 20)
+        let editingID = editingExistingTextID
         field.removeFromSuperview()
         activeTextField = nil
+        editingExistingTextID = nil
         window?.makeFirstResponder(self)
 
+        if let editingID, let idx = annotations.firstIndex(where: { $0.id == editingID }) {
+            if text.isEmpty {
+                pushUndoSnapshot(annotations)
+                annotations.remove(at: idx)
+                selectedAnnotationIDs.remove(editingID)
+                syncToolbarState()
+                needsDisplay = true
+            } else if annotations[idx].text != text {
+                pushUndoSnapshot(annotations)
+                annotations[idx].text = text
+                syncToolbarState()
+                needsDisplay = true
+            }
+            return
+        }
+
         if !text.isEmpty {
+            pushUndoSnapshot(annotations)
             let item = AnnotationItem(
                 tool: .text,
                 color: toolbarModel.selectedColor,
@@ -704,7 +1378,6 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 fontSize: fontSize
             )
             annotations.append(item)
-            redoStack.removeAll()
             syncToolbarState()
             needsDisplay = true
         }
@@ -713,35 +1386,116 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     private func cancelActiveTextField() {
         activeTextField?.removeFromSuperview()
         activeTextField = nil
+        editingExistingTextID = nil
         window?.makeFirstResponder(self)
     }
 
     // MARK: - Actions
 
-    private func undoAnnotation() {
-        guard let last = annotations.popLast() else { return }
-        if last.tool == .step {
-            nextStepNumber = max(1, nextStepNumber - 1)
+    private func selectOrToggleTool(_ tool: AnnotationTool) {
+        commitActiveTextFieldIfNeeded()
+        let nextTool = tool.toggled(from: toolbarModel.selectedTool)
+        toolbarModel.selectedTool = nextTool
+        if nextTool != .select {
+            selectedAnnotationIDs.removeAll()
         }
-        redoStack.append(last)
+        syncToolbarState()
+        updateCursor(for: currentMousePoint)
+        needsDisplay = true
+    }
+
+    private func applySelectedColorToSelectionIfNeeded(_ color: AnnotationColor) {
+        guard !selectedAnnotationIDs.isEmpty else { return }
+        let anyDiffers = annotations.contains { selectedAnnotationIDs.contains($0.id) && $0.color != color }
+        guard anyDiffers else { return }
+        pushUndoSnapshot(annotations)
+        for idx in annotations.indices where selectedAnnotationIDs.contains(annotations[idx].id) {
+            annotations[idx].color = color
+        }
+        syncToolbarState()
+        needsDisplay = true
+    }
+
+    private func handleStrokeEditingChanged(_ editing: Bool) {
+        if editing {
+            if strokeEditUndoSnapshot == nil, !selectedAnnotationIDs.isEmpty {
+                strokeEditUndoSnapshot = annotations
+            }
+        } else {
+            if let snapshot = strokeEditUndoSnapshot {
+                if snapshot != annotations {
+                    pushUndoSnapshot(snapshot)
+                    syncToolbarState()
+                }
+                strokeEditUndoSnapshot = nil
+            }
+        }
+    }
+
+    private func applyStrokeWidthToSelectionIfNeeded(_ width: Double) {
+        guard !selectedAnnotationIDs.isEmpty else { return }
+        if strokeEditUndoSnapshot == nil {
+            strokeEditUndoSnapshot = annotations
+        }
+        for idx in annotations.indices where selectedAnnotationIDs.contains(annotations[idx].id) {
+            annotations[idx].lineWidth = width
+            if annotations[idx].tool == .text {
+                annotations[idx].fontSize = max(16.0, width * 5.2)
+            }
+        }
+        needsDisplay = true
+    }
+
+    private func pushUndoSnapshot(_ snapshot: [AnnotationItem]) {
+        undoSnapshots.append(snapshot)
+        if undoSnapshots.count > 100 {
+            undoSnapshots.removeFirst(undoSnapshots.count - 100)
+        }
+        redoSnapshots.removeAll()
+    }
+
+    private func recomputeNextStepNumber() {
+        let maxStep = annotations.filter { $0.tool == .step }.map(\.stepNumber).max() ?? 0
+        nextStepNumber = maxStep + 1
+    }
+
+    private func deleteSelectedAnnotations() {
+        guard !selectedAnnotationIDs.isEmpty else { return }
+        pushUndoSnapshot(annotations)
+        annotations.removeAll { selectedAnnotationIDs.contains($0.id) }
+        selectedAnnotationIDs.removeAll()
+        recomputeNextStepNumber()
+        syncToolbarState()
+        updateCursor(for: currentMousePoint)
+        needsDisplay = true
+    }
+
+    private func undoAnnotation() {
+        guard let previous = undoSnapshots.popLast() else { return }
+        redoSnapshots.append(annotations)
+        annotations = previous
+        selectedAnnotationIDs.formIntersection(Set(annotations.map(\.id)))
+        recomputeNextStepNumber()
         syncToolbarState()
         needsDisplay = true
     }
 
     private func redoAnnotation() {
-        guard let item = redoStack.popLast() else { return }
-        if item.tool == .step {
-            nextStepNumber = max(nextStepNumber, item.stepNumber + 1)
-        }
-        annotations.append(item)
+        guard let next = redoSnapshots.popLast() else { return }
+        undoSnapshots.append(annotations)
+        annotations = next
+        selectedAnnotationIDs.formIntersection(Set(annotations.map(\.id)))
+        recomputeNextStepNumber()
         syncToolbarState()
         needsDisplay = true
     }
 
     private func clearAnnotations() {
+        guard !annotations.isEmpty else { return }
+        pushUndoSnapshot(annotations)
         annotations.removeAll()
-        redoStack.removeAll()
-        nextStepNumber = 1
+        selectedAnnotationIDs.removeAll()
+        recomputeNextStepNumber()
         syncToolbarState()
         needsDisplay = true
     }

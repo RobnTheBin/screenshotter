@@ -7,6 +7,7 @@ import CoreVideo
 import Foundation
 @preconcurrency import ScreenCaptureKit
 import ScreenshotterCore
+import VideoToolbox
 
 public enum RecordingMode: String, Sendable {
     case gif
@@ -58,7 +59,7 @@ public enum RecordingError: Error, LocalizedError {
 }
 
 /// Thread-safe frame sink for SCStream output buffers supporting pause/resume without timestamp gaps.
-private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let mode: RecordingMode
     let targetPixelWidth: Int
     let targetPixelHeight: Int
@@ -73,11 +74,14 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
     // Video writer state (protected by `lock`)
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
+    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var writerStarted: Bool = false
+    private var sessionStartPTS: CMTime?
     private var lastWrittenPTS: CMTime?
     private var pauseStartPTS: CMTime?
     private var totalPausedDuration: CMTime = .zero
     private var videoFrameCount: Int = 0
+    private var writerFailureDescription: String?
 
     // GIF buffer state (protected by `lock`)
     private var gifFrames: [GifFrame] = []
@@ -92,13 +96,15 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
         gifFPS: Int,
         gifMaxWidth: Int,
         assetWriter: AVAssetWriter? = nil,
-        videoInput: AVAssetWriterInput? = nil
+        videoInput: AVAssetWriterInput? = nil,
+        pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor? = nil
     ) {
         self.mode = mode
         self.targetPixelWidth = targetPixelWidth
         self.targetPixelHeight = targetPixelHeight
         self.assetWriter = assetWriter
         self.videoInput = videoInput
+        self.pixelBufferAdaptor = pixelBufferAdaptor
         self.gifTargetFrameInterval = 1.0 / Double(max(1, gifFPS))
         self.gifMaxWidth = gifMaxWidth
         super.init()
@@ -125,6 +131,7 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
         let writer = assetWriter
         assetWriter = nil
         videoInput = nil
+        pixelBufferAdaptor = nil
         lock.unlock()
         writer?.cancelWriting()
     }
@@ -137,29 +144,55 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
         return captured
     }
 
-    func finishVideoWriting() async throws {
-        let writerAndInput: (AVAssetWriter, AVAssetWriterInput)? = {
+    func finishVideoWriting(finalDuration: Double) async throws {
+        let snapshot: (
+            writer: AVAssetWriter?,
+            input: AVAssetWriterInput?,
+            started: Bool,
+            frameCount: Int,
+            lastPTS: CMTime?,
+            failureDesc: String?
+        ) = {
             lock.lock()
             defer { lock.unlock() }
-            guard let writer = assetWriter, let input = videoInput, writerStarted, videoFrameCount > 0 else {
-                return nil
-            }
-            return (writer, input)
+            return (assetWriter, videoInput, writerStarted, videoFrameCount, lastWrittenPTS, writerFailureDescription)
         }()
 
-        guard let (writer, input) = writerAndInput else {
+        guard let writer = snapshot.writer, let input = snapshot.input else {
             throw RecordingError.noFramesCaptured
         }
 
-        input.markAsFinished()
-        await withCheckedContinuation { continuation in
-            writer.finishWriting {
-                continuation.resume()
+        if writer.status == .failed {
+            let message = snapshot.failureDesc ?? writer.error?.localizedDescription ?? "Unknown writer failure"
+            throw RecordingError.encodingFailed(message)
+        }
+
+        guard snapshot.started, snapshot.frameCount > 0 else {
+            if writer.status == .writing {
+                writer.cancelWriting()
+            }
+            throw RecordingError.noFramesCaptured
+        }
+
+        if writer.status == .writing {
+            if let lastPTS = snapshot.lastPTS {
+                let minEnd = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 30))
+                let targetEnd = CMTime(seconds: max(0.1, finalDuration), preferredTimescale: 600)
+                let endPTS = CMTimeMaximum(minEnd, targetEnd)
+                writer.endSession(atSourceTime: endPTS)
+            }
+            input.markAsFinished()
+            await withCheckedContinuation { continuation in
+                writer.finishWriting {
+                    continuation.resume()
+                }
             }
         }
 
-        if writer.status == .failed {
-            let message = writer.error?.localizedDescription ?? "Unknown writer failure"
+        if writer.status != .completed {
+            let message = snapshot.failureDesc
+                ?? writer.error?.localizedDescription
+                ?? "Writer finished with status \(writer.status.rawValue)"
             throw RecordingError.encodingFailed(message)
         }
     }
@@ -170,16 +203,17 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
-        guard CMSampleBufferIsValid(sampleBuffer) else { return }
+        guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
-        // Check frame status from ScreenCaptureKit attachments so blank/suspended frames are ignored.
-        if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let attachments = attachmentsArray.first,
-           let statusRaw = attachments[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
-           status != .complete && status != .idle {
+        // Only process complete frames carrying an actual image buffer; .idle/.blank/.suspended frames lack pixel data.
+        guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let attachments = attachmentsArray.first,
+              let statusRaw = attachments[.status] as? Int,
+              let status = SCFrameStatus(rawValue: statusRaw),
+              status == .complete else {
             return
         }
+        guard CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
 
         switch mode {
         case .video:
@@ -190,8 +224,9 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
     }
 
     private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard rawPTS.isValid else { return }
+        guard rawPTS.isValid && rawPTS.isNumeric else { return }
 
         lock.lock()
         guard !isCancelled, !isFinalizing else {
@@ -215,12 +250,19 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
             pauseStartPTS = nil
         }
 
-        var adjustedPTS = CMTimeSubtract(rawPTS, totalPausedDuration)
+        if sessionStartPTS == nil {
+            sessionStartPTS = rawPTS
+        }
+        let startPTS = sessionStartPTS ?? rawPTS
+        var adjustedPTS = CMTimeSubtract(CMTimeSubtract(rawPTS, startPTS), totalPausedDuration)
+        if CMTimeCompare(adjustedPTS, .zero) < 0 {
+            adjustedPTS = .zero
+        }
         if let last = lastWrittenPTS, CMTimeCompare(adjustedPTS, last) <= 0 {
             adjustedPTS = CMTimeAdd(last, CMTime(value: 1, timescale: 600))
         }
 
-        guard let writer = assetWriter, let input = videoInput else {
+        guard let writer = assetWriter, let input = videoInput, let adaptor = pixelBufferAdaptor else {
             lock.unlock()
             return
         }
@@ -232,39 +274,67 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
         lock.unlock()
 
         if needsStartSession && writer.status == .unknown {
-            writer.startWriting()
+            guard writer.startWriting() else {
+                lock.lock()
+                writerFailureDescription = writer.error?.localizedDescription ?? "AVAssetWriter failed to start writing."
+                lock.unlock()
+                return
+            }
             writer.startSession(atSourceTime: adjustedPTS)
+        }
+
+        if writer.status == .failed {
+            lock.lock()
+            writerFailureDescription = writer.error?.localizedDescription ?? writerFailureDescription
+            lock.unlock()
+            return
         }
 
         guard writer.status == .writing, input.isReadyForMoreMediaData else { return }
 
-        let bufferToAppend: CMSampleBuffer
-        if CMTimeCompare(adjustedPTS, rawPTS) != 0 {
-            var timing = CMSampleTimingInfo(
-                duration: CMSampleBufferGetDuration(sampleBuffer),
-                presentationTimeStamp: adjustedPTS,
-                decodeTimeStamp: .invalid
-            )
-            var retimed: CMSampleBuffer?
-            let status = CMSampleBufferCreateCopyWithNewTiming(
-                allocator: kCFAllocatorDefault,
-                sampleBuffer: sampleBuffer,
-                sampleTimingEntryCount: 1,
-                sampleTimingArray: &timing,
-                sampleBufferOut: &retimed
-            )
-            guard status == noErr, let retimed else { return }
-            bufferToAppend = retimed
+        let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let pbFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let bufferToAppend: CVPixelBuffer
+        if pbWidth == targetPixelWidth && pbHeight == targetPixelHeight && pbFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            bufferToAppend = pixelBuffer
+        } else if let converted = makePoolPixelBuffer(from: pixelBuffer, adaptor: adaptor) {
+            bufferToAppend = converted
         } else {
-            bufferToAppend = sampleBuffer
+            return
         }
 
-        if input.append(bufferToAppend) {
+        if adaptor.append(bufferToAppend, withPresentationTime: adjustedPTS) {
             lock.lock()
             lastWrittenPTS = adjustedPTS
             videoFrameCount += 1
             lock.unlock()
+        } else if writer.status == .failed {
+            lock.lock()
+            writerFailureDescription = writer.error?.localizedDescription ?? "Failed to append video frame."
+            lock.unlock()
         }
+    }
+
+    private func makePoolPixelBuffer(
+        from sourceBuffer: CVPixelBuffer,
+        adaptor: AVAssetWriterInputPixelBufferAdaptor
+    ) -> CVPixelBuffer? {
+        guard let pool = adaptor.pixelBufferPool else { return nil }
+        var outputBuffer: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outputBuffer)
+        guard status == kCVReturnSuccess, let dst = outputBuffer else { return nil }
+
+        let ciSource = CIImage(cvPixelBuffer: sourceBuffer)
+        let srcExtent = ciSource.extent
+        guard srcExtent.width > 0, srcExtent.height > 0 else { return nil }
+
+        let sx = CGFloat(targetPixelWidth) / srcExtent.width
+        let sy = CGFloat(targetPixelHeight) / srcExtent.height
+        let scaled = ciSource.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        let bounds = CGRect(x: 0, y: 0, width: targetPixelWidth, height: targetPixelHeight)
+        ciContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+        return dst
     }
 
     private func handleGifSample(_ sampleBuffer: CMSampleBuffer) {
@@ -310,6 +380,102 @@ private final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStreamDel
     }
 }
 
+public final class PendingRecordingExport: @unchecked Sendable {
+    private let mode: RecordingMode
+    private let outputURL: URL
+    private let stream: SCStream?
+    private let sampleQueue: DispatchQueue
+    private let processor: StreamSampleProcessor
+    private let finalDuration: Double
+    private let targetWidthPx: Int
+    private let targetHeightPx: Int
+    private let gifQuality: GifQuality
+    private let animatedFormat: AnimatedFormat
+    private let storageManager: CaptureStorageManager
+
+    fileprivate init(
+        mode: RecordingMode,
+        outputURL: URL,
+        stream: SCStream?,
+        sampleQueue: DispatchQueue,
+        processor: StreamSampleProcessor,
+        finalDuration: Double,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        gifQuality: GifQuality,
+        animatedFormat: AnimatedFormat,
+        storageManager: CaptureStorageManager
+    ) {
+        self.mode = mode
+        self.outputURL = outputURL
+        self.stream = stream
+        self.sampleQueue = sampleQueue
+        self.processor = processor
+        self.finalDuration = finalDuration
+        self.targetWidthPx = targetWidthPx
+        self.targetHeightPx = targetHeightPx
+        self.gifQuality = gifQuality
+        self.animatedFormat = animatedFormat
+        self.storageManager = storageManager
+    }
+
+    public func finish() async throws -> CaptureItem {
+        if let stream {
+            try? await stream.stopCapture()
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sampleQueue.async {
+                continuation.resume()
+            }
+        }
+
+        switch mode {
+        case .video:
+            do {
+                try await processor.finishVideoWriting(finalDuration: finalDuration)
+            } catch {
+                try? FileManager.default.removeItem(at: outputURL)
+                throw error
+            }
+            let fileSize = storageManager.fileSizeBytes(at: outputURL)
+            return CaptureItem(
+                fileURL: outputURL,
+                kind: .video,
+                createdAt: Date(),
+                pixelWidth: targetWidthPx,
+                pixelHeight: targetHeightPx,
+                durationSeconds: finalDuration,
+                fileSizeBytes: fileSize
+            )
+
+        case .gif:
+            let frames = processor.drainGifFrames()
+            guard !frames.isEmpty else {
+                throw RecordingError.noFramesCaptured
+            }
+            let encodedWidth = frames.first?.image.width ?? targetWidthPx
+            let encodedHeight = frames.first?.image.height ?? targetHeightPx
+            let encoder = GifEncoder()
+            if animatedFormat == .heics {
+                try encoder.encodeAnimatedHEIC(frames: frames, to: outputURL, loopCount: 0, quality: gifQuality)
+            } else {
+                try encoder.encode(frames: frames, to: outputURL, loopCount: 0, quality: gifQuality)
+            }
+            let fileSize = storageManager.fileSizeBytes(at: outputURL)
+            return CaptureItem(
+                fileURL: outputURL,
+                kind: .gif,
+                createdAt: Date(),
+                pixelWidth: encodedWidth,
+                pixelHeight: encodedHeight,
+                durationSeconds: finalDuration,
+                fileSizeBytes: fileSize
+            )
+        }
+    }
+}
+
 @MainActor
 public final class RecordingEngine: ObservableObject {
     @Published public private(set) var state: RecordingState = .idle
@@ -317,7 +483,9 @@ public final class RecordingEngine: ObservableObject {
 
     private let captureService: ScreenCaptureService
     private let storageManager: CaptureStorageManager
-    private let sampleQueue = DispatchQueue(label: "com.screenshotter.recording.samples", qos: .userInitiated)
+    private var activeSampleQueue: DispatchQueue?
+    private var activeGifQuality: GifQuality = .balanced
+    private var activeAnimatedFormat: AnimatedFormat = .gif
 
     private var stream: SCStream?
     private var processor: StreamSampleProcessor?
@@ -347,18 +515,17 @@ public final class RecordingEngine: ObservableObject {
         guard state == .idle else {
             throw RecordingError.alreadyRecording
         }
-        guard selectionRect.width >= 8, selectionRect.height >= 8 else {
+        let screenBounds = CGRect(origin: .zero, size: screen.frame.size)
+        let clampedRect = selectionRect.intersection(screenBounds)
+        guard clampedRect.width >= 8, clampedRect.height >= 8 else {
             throw RecordingError.invalidSelection
         }
 
         let (_, filter) = try await captureService.makeContentFilter(for: screen)
         let scale = screen.backingScaleFactor
 
-        let rawWidthPx = max(2, Int((selectionRect.width * scale).rounded()))
-        let rawHeightPx = max(2, Int((selectionRect.height * scale).rounded()))
-        // H.264 requires even dimensions.
-        let evenWidthPx = max(2, (rawWidthPx / 2) * 2)
-        let evenHeightPx = max(2, (rawHeightPx / 2) * 2)
+        let rawWidthPx = max(2, Int((clampedRect.width * scale).rounded()))
+        let rawHeightPx = max(2, Int((clampedRect.height * scale).rounded()))
 
         let baseFolder = URL(
             fileURLWithPath: (settings.saveFolderPath as NSString).expandingTildeInPath,
@@ -368,21 +535,42 @@ public final class RecordingEngine: ObservableObject {
             baseFolder: baseFolder,
             kind: mode.captureKind,
             date: Date(),
-            format: settings.monthFolderFormat
+            format: settings.monthFolderFormat,
+            fileExtensionOverride: mode == .gif ? settings.animatedFormat.fileExtension : nil
         )
 
         let streamConfig = SCStreamConfiguration()
-        streamConfig.sourceRect = selectionRect
+        streamConfig.sourceRect = clampedRect
         streamConfig.showsCursor = settings.showCursorInRecordings
         streamConfig.capturesAudio = false
         streamConfig.scalesToFit = true
-        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
         streamConfig.queueDepth = 5
 
         let processor: StreamSampleProcessor
+        let sampleQueue = DispatchQueue(
+            label: "com.screenshotter.recording.samples.\(UUID().uuidString)",
+            qos: .userInitiated
+        )
 
         switch mode {
         case .video:
+            streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            // Hardware video encoders require even dimensions within encoder bounds.
+            let effectiveVideoScale = min(scale, settings.videoScale.maxScaleFactor)
+            let videoRawWidthPx = max(2, Int((clampedRect.width * effectiveVideoScale).rounded()))
+            let videoRawHeightPx = max(2, Int((clampedRect.height * effectiveVideoScale).rounded()))
+            let maxDim = settings.videoQuality.maxDimension
+            var scaledW = Double(videoRawWidthPx)
+            var scaledH = Double(videoRawHeightPx)
+            let longest = max(scaledW, scaledH)
+            if longest > Double(maxDim) {
+                let ratio = Double(maxDim) / longest
+                scaledW *= ratio
+                scaledH *= ratio
+            }
+            let evenWidthPx = min(maxDim, max(16, (Int(scaledW.rounded()) / 2) * 2))
+            let evenHeightPx = min(maxDim, max(16, (Int(scaledH.rounded()) / 2) * 2))
+
             streamConfig.width = evenWidthPx
             streamConfig.height = evenHeightPx
             let fps = max(15, settings.videoFPS)
@@ -394,26 +582,63 @@ public final class RecordingEngine: ObservableObject {
             } catch {
                 throw RecordingError.writerSetupFailed(error.localizedDescription)
             }
+            writer.shouldOptimizeForNetworkUse = true
 
-            let pixelCount = Double(evenWidthPx * evenHeightPx)
-            let bitrate = max(1_200_000, Int(pixelCount * Double(fps) * settings.videoQuality.bitsPerPixelFactor))
-            let videoSettings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: evenWidthPx,
-                AVVideoHeightKey: evenHeightPx,
-                AVVideoCompressionPropertiesKey: [
+            let videoSettings: [String: Any]
+            switch settings.videoCodec {
+            case .hevc:
+                let compressionProps: [String: Any] = [
+                    AVVideoQualityKey: settings.videoQuality.hevcQuality,
+                    AVVideoExpectedSourceFrameRateKey: fps,
+                    AVVideoMaxKeyFrameIntervalKey: fps * 10,
+                    AVVideoMaxKeyFrameIntervalDurationKey: 10.0,
+                    AVVideoAllowFrameReorderingKey: true,
+                    kVTCompressionPropertyKey_RealTime as String: false,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String: false
+                ]
+                videoSettings = [
+                    AVVideoCodecKey: AVVideoCodecType.hevc,
+                    AVVideoWidthKey: evenWidthPx,
+                    AVVideoHeightKey: evenHeightPx,
+                    AVVideoCompressionPropertiesKey: compressionProps
+                ]
+            case .h264:
+                let bitrate = settings.videoQuality.h264TargetBitrate(width: evenWidthPx, height: evenHeightPx, fps: fps)
+                let compressionProps: [String: Any] = [
                     AVVideoAverageBitRateKey: bitrate,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                    AVVideoExpectedSourceFrameRateKey: fps
+                    AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
+                    AVVideoExpectedSourceFrameRateKey: fps,
+                    AVVideoMaxKeyFrameIntervalKey: fps * 10,
+                    AVVideoMaxKeyFrameIntervalDurationKey: 10.0,
+                    AVVideoAllowFrameReorderingKey: true,
+                    kVTCompressionPropertyKey_RealTime as String: false,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String: false
                 ]
-            ]
+                videoSettings = [
+                    AVVideoCodecKey: AVVideoCodecType.h264,
+                    AVVideoWidthKey: evenWidthPx,
+                    AVVideoHeightKey: evenHeightPx,
+                    AVVideoCompressionPropertiesKey: compressionProps
+                ]
+            }
 
             let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             input.expectsMediaDataInRealTime = true
             guard writer.canAdd(input) else {
-                throw RecordingError.writerSetupFailed("Cannot attach H.264 video input.")
+                throw RecordingError.writerSetupFailed("Cannot attach video input.")
             }
             writer.add(input)
+
+            let sourcePixelAttributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey as String: evenWidthPx,
+                kCVPixelBufferHeightKey as String: evenHeightPx
+            ]
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input,
+                sourcePixelBufferAttributes: sourcePixelAttributes
+            )
 
             processor = StreamSampleProcessor(
                 mode: .video,
@@ -422,10 +647,12 @@ public final class RecordingEngine: ObservableObject {
                 gifFPS: settings.gifFPS,
                 gifMaxWidth: settings.gifMaxWidth,
                 assetWriter: writer,
-                videoInput: input
+                videoInput: input,
+                pixelBufferAdaptor: adaptor
             )
 
         case .gif:
+            streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
             let gifWidth: Int
             let gifHeight: Int
             if settings.gifMaxWidth > 0 && rawWidthPx > settings.gifMaxWidth {
@@ -455,6 +682,9 @@ public final class RecordingEngine: ObservableObject {
         try await scStream.startCapture()
 
         self.stream = scStream
+        self.activeSampleQueue = sampleQueue
+        self.activeGifQuality = settings.gifQuality
+        self.activeAnimatedFormat = settings.animatedFormat
         self.processor = processor
         self.outputURL = destinationURL
         self.activeMode = mode
@@ -487,8 +717,11 @@ public final class RecordingEngine: ObservableObject {
         }
     }
 
-    public func finalizeRecording() async throws -> CaptureItem {
-        guard let mode = activeMode, let outputURL, let processor else {
+    public func detachForBackgroundFinalization() throws -> PendingRecordingExport {
+        guard let mode = activeMode,
+              let outputURL,
+              let processor,
+              let sampleQueue = activeSampleQueue else {
             throw RecordingError.noFramesCaptured
         }
 
@@ -499,84 +732,74 @@ public final class RecordingEngine: ObservableObject {
         let finalDuration = max(0.1, accumulatedActiveSeconds)
         elapsedSeconds = finalDuration
         stopElapsedTimer()
-        state = .finalizing(mode)
-
         processor.beginFinalizing()
 
-        if let stream {
-            try? await stream.stopCapture()
+        let export = PendingRecordingExport(
+            mode: mode,
+            outputURL: outputURL,
+            stream: stream,
+            sampleQueue: sampleQueue,
+            processor: processor,
+            finalDuration: finalDuration,
+            targetWidthPx: targetWidthPx,
+            targetHeightPx: targetHeightPx,
+            gifQuality: activeGifQuality,
+            animatedFormat: activeAnimatedFormat,
+            storageManager: storageManager
+        )
+        cleanupSession()
+        return export
+    }
+
+    public func finalizeRecording() async throws -> CaptureItem {
+        let export = try detachForBackgroundFinalization()
+        return try await export.finish()
+    }
+
+    public func detachForBackgroundCancellation() -> (@Sendable () async -> Void)? {
+        stopElapsedTimer()
+        processor?.beginFinalizing()
+
+        let streamToStop = stream
+        let queueToDrain = activeSampleQueue
+        let procToCancel = processor
+        let urlToDelete = outputURL
+
+        cleanupSession()
+
+        guard streamToStop != nil || procToCancel != nil || urlToDelete != nil else {
+            return nil
         }
-        self.stream = nil
 
-        defer {
-            cleanupSession()
-        }
-
-        switch mode {
-        case .video:
-            do {
-                try await processor.finishVideoWriting()
-            } catch {
-                try? FileManager.default.removeItem(at: outputURL)
-                throw error
+        return { @Sendable in
+            if let streamToStop {
+                try? await streamToStop.stopCapture()
             }
-
-            let fileSize = storageManager.fileSizeBytes(at: outputURL)
-            return CaptureItem(
-                fileURL: outputURL,
-                kind: .video,
-                createdAt: Date(),
-                pixelWidth: targetWidthPx,
-                pixelHeight: targetHeightPx,
-                durationSeconds: finalDuration,
-                fileSizeBytes: fileSize
-            )
-
-        case .gif:
-            let frames = processor.drainGifFrames()
-            guard !frames.isEmpty else {
-                throw RecordingError.noFramesCaptured
+            if let queueToDrain {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    queueToDrain.async {
+                        continuation.resume()
+                    }
+                }
             }
-
-            let encodedWidth = frames.first?.image.width ?? targetWidthPx
-            let encodedHeight = frames.first?.image.height ?? targetHeightPx
-
-            try await Task.detached(priority: .userInitiated) {
-                let encoder = GifEncoder()
-                try encoder.encode(frames: frames, to: outputURL, loopCount: 0)
-            }.value
-
-            let fileSize = storageManager.fileSizeBytes(at: outputURL)
-            return CaptureItem(
-                fileURL: outputURL,
-                kind: .gif,
-                createdAt: Date(),
-                pixelWidth: encodedWidth,
-                pixelHeight: encodedHeight,
-                durationSeconds: finalDuration,
-                fileSizeBytes: fileSize
-            )
+            procToCancel?.cancelAndCleanup()
+            if let urlToDelete {
+                try? FileManager.default.removeItem(at: urlToDelete)
+            }
         }
     }
 
     public func cancelRecording() async {
-        stopElapsedTimer()
-
-        if let stream {
-            try? await stream.stopCapture()
-        }
-        self.stream = nil
-
-        processor?.cancelAndCleanup()
-
-        if let outputURL {
-            try? FileManager.default.removeItem(at: outputURL)
-        }
-
-        cleanupSession()
+        await detachForBackgroundCancellation()?()
     }
 
     private func cleanupSession() {
+        stream = nil
+        activeSampleQueue = nil
+        activeGifQuality = .balanced
+        activeAnimatedFormat = .gif
+        targetWidthPx = 0
+        targetHeightPx = 0
         processor = nil
         outputURL = nil
         activeMode = nil

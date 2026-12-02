@@ -282,7 +282,7 @@ public struct SettingsView: View {
                         Text(action.displayName).tag(action)
                     }
                 }
-                Text("Tip: Click and drag any thumbnail to the right to dismiss it immediately. Hovering pauses the auto-hide countdown.")
+                Text("Tip: Click-drag or two-finger swipe any thumbnail to the right to dismiss it immediately. Hovering pauses the auto-hide countdown.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -298,6 +298,7 @@ public struct SettingsView: View {
             Section("GIF Recording (Press G in Area Tool)") {
                 Picker("GIF Frame Rate", selection: $settingsStore.data.gifFPS) {
                     Text("10 FPS (Smallest)").tag(10)
+                    Text("12 FPS (Recommended)").tag(12)
                     Text("15 FPS (Balanced)").tag(15)
                     Text("20 FPS (Smooth)").tag(20)
                     Text("24 FPS (Fluid)").tag(24)
@@ -305,9 +306,22 @@ public struct SettingsView: View {
 
                 Picker("GIF Max Width", selection: $settingsStore.data.gifMaxWidth) {
                     Text("720 px").tag(720)
-                    Text("960 px").tag(960)
-                    Text("1280 px (Recommended)").tag(1280)
+                    Text("960 px (Recommended)").tag(960)
+                    Text("1280 px").tag(1280)
                     Text("Native Resolution").tag(0)
+                }
+
+                Picker("GIF Compression", selection: $settingsStore.data.gifQuality) {
+                    ForEach(GifQuality.allCases) { quality in
+                        Text(quality.displayName).tag(quality)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Animated Format", selection: $settingsStore.data.animatedFormat) {
+                    ForEach(AnimatedFormat.allCases) { format in
+                        Text(format.displayName).tag(format)
+                    }
                 }
             }
 
@@ -324,11 +338,24 @@ public struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Picker("Resolution Scale", selection: $settingsStore.data.videoScale) {
+                    ForEach(VideoScale.allCases) { videoScale in
+                        Text(videoScale.displayName).tag(videoScale)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Video Codec", selection: $settingsStore.data.videoCodec) {
+                    ForEach(VideoCodec.allCases) { codec in
+                        Text(codec.displayName).tag(codec)
+                    }
+                }
             }
 
             Section("General Recording") {
                 Toggle("Show mouse cursor in GIFs and videos", isOn: $settingsStore.data.showCursorInRecordings)
-                Text("While selecting an area, press G to start/pause GIF recording or V to start/pause Video recording. Press Enter or right-click to finalize.")
+                Text("While recording, hover over the glass control box to use G/V/Space/P (Pause/Resume), Enter or Right-Click (Finish), and Esc (Cancel) without affecting other apps.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }

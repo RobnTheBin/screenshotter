@@ -84,4 +84,11 @@ public struct CaptureItem: Identifiable, Codable, Equatable, Sendable {
     public var formattedFileSize: String {
         ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
     }
+
+    public var displayBadgeLabel: String {
+        if kind == .gif && fileURL.pathExtension.lowercased() == "heics" {
+            return "HEIC"
+        }
+        return kind.badgeLabel
+    }
 }

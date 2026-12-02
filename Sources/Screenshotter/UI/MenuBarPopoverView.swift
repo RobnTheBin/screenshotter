@@ -68,6 +68,20 @@ public struct MenuBarPopoverView: View {
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            if coordinator.activeBackgroundExports > 0 {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Processing \(coordinator.activeBackgroundExports == 1 ? "recording" : "\(coordinator.activeBackgroundExports) recordings") in background…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
             // Primary capture action tiles
             HStack(spacing: 8) {
                 CaptureActionTile(
@@ -259,7 +273,7 @@ private struct RecentCaptureRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 HStack(spacing: 5) {
-                    Text(item.kind.badgeLabel)
+                    Text(item.displayBadgeLabel)
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(.secondary)
                     Text("•")

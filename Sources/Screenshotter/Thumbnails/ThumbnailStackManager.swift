@@ -1,25 +1,90 @@
 import AppKit
+import os
 import Quartz
 import SwiftUI
 import ScreenshotterCore
 
-/// Custom borderless panel that detects left-click, drag-right-to-dismiss, middle-click,
-/// right-click, and hover without stealing focus from the active application.
+/// Custom borderless panel that detects left-click, unconstrained drag-right-to-dismiss
+/// (hiding and dissociating the cursor so screen edges never block motion), two-finger
+/// swipe-right-to-dismiss, middle-click, right-click, and hover without stealing focus.
 @MainActor
 private final class ThumbnailOverlayPanel: NSPanel {
     var onLeftClick: (() -> Void)?
     var onMiddleClick: (() -> Void)?
     var onRightClick: (() -> Void)?
     var onDragDelta: ((CGFloat) -> Void)?
-    var onDragEnded: ((CGFloat) -> Void)?
-    var onHoverChanged: ((Bool) -> Void)?
+    var onDragEnded: ((CGFloat, CGFloat) -> Void)?
+    var onInteractionStateChanged: ((Bool) -> Void)?
 
-    private var mouseDownScreenPoint: CGPoint?
+    private var isTrackingMouseDown = false
     private var isDraggingRight = false
-    private var footerProtectedHeight: CGFloat = 48
+    private var accumulatedDragX: CGFloat = 0
+    private var accumulatedDragDist: CGFloat = 0
+    private var lastDragStepX: CGFloat = 0
+
+    private var swipeAccumulatedX: CGFloat = 0
+    private var swipeAccumulatedY: CGFloat = 0
+    private var lastSwipeStepX: CGFloat = 0
+    private var isSwipeScrolling = false
+    private var swipeConsumedUntilNextBegan = false
+
+    private let cursorCapturedLock = OSAllocatedUnfairLock(initialState: false)
+    private static let invisibleCursor = NSCursor(
+        image: NSImage(size: NSSize(width: 1, height: 1)),
+        hotSpot: .zero
+    )
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    deinit {
+        let wasCaptured = cursorCapturedLock.withLock { captured in
+            let prev = captured
+            captured = false
+            return prev
+        }
+        if wasCaptured {
+            CGDisplayShowCursor(CGMainDisplayID())
+            CGAssociateMouseAndMouseCursorPosition(1)
+            Task { @MainActor in
+                NSCursor.pop()
+            }
+        }
+    }
+
+    override func orderOut(_ sender: Any?) {
+        releaseCursorCapture()
+        super.orderOut(sender)
+    }
+
+    override func close() {
+        releaseCursorCapture()
+        super.close()
+    }
+
+    private func engageCursorCapture() {
+        let shouldEngage = cursorCapturedLock.withLock { captured in
+            if captured { return false }
+            captured = true
+            return true
+        }
+        guard shouldEngage else { return }
+        CGAssociateMouseAndMouseCursorPosition(0)
+        Self.invisibleCursor.push()
+        CGDisplayHideCursor(CGMainDisplayID())
+    }
+
+    func releaseCursorCapture() {
+        let wasCaptured = cursorCapturedLock.withLock { captured in
+            let prev = captured
+            captured = false
+            return prev
+        }
+        guard wasCaptured else { return }
+        CGDisplayShowCursor(CGMainDisplayID())
+        NSCursor.pop()
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
@@ -34,39 +99,123 @@ private final class ThumbnailOverlayPanel: NSPanel {
         case .leftMouseDown:
             let local = event.locationInWindow
             // Let SwiftUI handle clicks on the footer action buttons and top-right close button.
-            if local.y <= footerProtectedHeight + 8 ||
-                (local.x >= frame.width - 42 && local.y >= frame.height - 42) {
-                mouseDownScreenPoint = nil
+            if (local.y <= 50 && local.x >= frame.width - 118) ||
+                (local.x >= frame.width - 40 && local.y >= frame.height - 40) {
+                isTrackingMouseDown = false
                 super.sendEvent(event)
                 return
             }
-            mouseDownScreenPoint = NSEvent.mouseLocation
+            isTrackingMouseDown = true
             isDraggingRight = false
+            accumulatedDragX = 0
+            accumulatedDragDist = 0
+            lastDragStepX = 0
             return
         case .leftMouseDragged:
-            if let start = mouseDownScreenPoint {
-                let current = NSEvent.mouseLocation
-                let dx = current.x - start.x
-                if dx > 5 {
+            if isTrackingMouseDown {
+                let stepX = event.deltaX
+                let stepY = event.deltaY
+                accumulatedDragX += stepX
+                accumulatedDragDist += hypot(stepX, stepY)
+                lastDragStepX = stepX
+
+                if !isDraggingRight && accumulatedDragX > 4 {
                     isDraggingRight = true
+                    onInteractionStateChanged?(true)
+                    engageCursorCapture()
+                }
+
+                if isDraggingRight {
+                    let dx = max(0, accumulatedDragX)
                     onDragDelta?(dx)
-                } else if isDraggingRight {
-                    onDragDelta?(max(0, dx))
+                    if dx >= frame.width * 0.68 {
+                        isTrackingMouseDown = false
+                        isDraggingRight = false
+                        releaseCursorCapture()
+                        onInteractionStateChanged?(false)
+                        onDragEnded?(dx, max(10, lastDragStepX))
+                    }
                 }
                 return
             }
         case .leftMouseUp:
-            if let start = mouseDownScreenPoint {
-                let current = NSEvent.mouseLocation
-                let dx = current.x - start.x
-                let totalDist = hypot(dx, current.y - start.y)
-                mouseDownScreenPoint = nil
-                if isDraggingRight {
-                    isDraggingRight = false
-                    onDragEnded?(dx)
-                } else if totalDist < 7 {
+            if isTrackingMouseDown {
+                let wasDragging = isDraggingRight
+                let finalDx = max(0, accumulatedDragX)
+                let velocity = lastDragStepX
+                let dist = accumulatedDragDist
+                isTrackingMouseDown = false
+                isDraggingRight = false
+                releaseCursorCapture()
+                if wasDragging {
+                    onInteractionStateChanged?(false)
+                    onDragEnded?(finalDx, velocity)
+                } else if dist < 7 {
                     onLeftClick?()
                 }
+                return
+            }
+        case .scrollWheel:
+            guard event.hasPreciseScrollingDeltas else { break }
+
+            let physicalDeltaX = event.isDirectionInvertedFromDevice
+                ? event.scrollingDeltaX
+                : -event.scrollingDeltaX
+
+            if event.phase == .mayBegin {
+                return
+            }
+
+            if event.phase == .began {
+                swipeAccumulatedX = 0
+                swipeAccumulatedY = 0
+                lastSwipeStepX = 0
+                isSwipeScrolling = false
+                swipeConsumedUntilNextBegan = false
+                return
+            }
+
+            if swipeConsumedUntilNextBegan || (event.phase == [] && event.momentumPhase != []) {
+                return
+            }
+
+            if event.phase == .changed || event.phase == .stationary || event.phase == [] {
+                swipeAccumulatedX += physicalDeltaX
+                swipeAccumulatedY += abs(event.scrollingDeltaY)
+                lastSwipeStepX = physicalDeltaX
+
+                if !isSwipeScrolling && swipeAccumulatedX > 4 && swipeAccumulatedX > swipeAccumulatedY * 1.1 {
+                    isSwipeScrolling = true
+                    onInteractionStateChanged?(true)
+                }
+
+                if isSwipeScrolling {
+                    let dx = max(0, swipeAccumulatedX)
+                    onDragDelta?(dx)
+                    if dx >= frame.width * 0.65 {
+                        isSwipeScrolling = false
+                        swipeConsumedUntilNextBegan = true
+                        onInteractionStateChanged?(false)
+                        onDragEnded?(dx, max(10, lastSwipeStepX))
+                    }
+                }
+                return
+            }
+
+            if event.phase == .ended || event.phase == .cancelled {
+                if isSwipeScrolling {
+                    let finalDx = event.phase == .ended ? max(0, swipeAccumulatedX) : 0
+                    let velocity = event.phase == .ended ? lastSwipeStepX : 0
+                    isSwipeScrolling = false
+                    swipeConsumedUntilNextBegan = true
+                    onInteractionStateChanged?(false)
+                    onDragEnded?(finalDx, velocity)
+                }
+                return
+            }
+        case .swipe:
+            if event.deltaX < 0 {
+                onDragEnded?(1000, 20)
                 return
             }
         default:
@@ -133,6 +282,7 @@ private final class ThumbnailEntry {
     var anchoredOrigin: CGPoint = .zero
     var remainingSeconds: Double
     let totalSeconds: Double
+    var isInteracting: Bool = false
     var isDismissing: Bool = false
 
     init(model: ThumbnailCardModel, panel: ThumbnailOverlayPanel, duration: Double) {
@@ -183,12 +333,38 @@ public final class ThumbnailStackManager {
         )
 
         let hosting = NSHostingView(rootView: cardView)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.layoutSubtreeIfNeeded()
-        let panelSize = hosting.fittingSize
+        let fitting = hosting.fittingSize
+        let panelSize = CGSize(width: ceil(fitting.width), height: ceil(fitting.height))
 
         let container = HoverTrackingContainerView(frame: CGRect(origin: .zero, size: panelSize))
+        if #available(macOS 26.0, *) {
+            let glassView = NSGlassEffectView(frame: container.bounds)
+            glassView.style = .regular
+            glassView.cornerRadius = 16
+            glassView.autoresizingMask = [.width, .height]
+            if #available(macOS 27.0, *) {
+                glassView.effectIsInteractive = true
+            }
+            container.addSubview(glassView)
+        } else {
+            let effectView = NSVisualEffectView(frame: container.bounds)
+            effectView.material = .hudWindow
+            effectView.blendingMode = .behindWindow
+            effectView.state = .active
+            effectView.wantsLayer = true
+            effectView.layer?.cornerRadius = 16
+            effectView.layer?.masksToBounds = true
+            effectView.autoresizingMask = [.width, .height]
+            container.addSubview(effectView)
+        }
+
         hosting.frame = container.bounds
         hosting.autoresizingMask = [.width, .height]
+        hosting.layer?.cornerRadius = 16
+        hosting.layer?.masksToBounds = true
         container.addSubview(hosting)
 
         let panel = ThumbnailOverlayPanel(
@@ -197,9 +373,11 @@ public final class ThumbnailStackManager {
             backing: .buffered,
             defer: false
         )
+        panel.setContentSize(panelSize)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.animationBehavior = .none
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isReleasedWhenClosed = false
@@ -213,6 +391,10 @@ public final class ThumbnailStackManager {
 
         container.onHoverChanged = { [weak model] hovered in
             model?.isHovered = hovered
+        }
+
+        panel.onInteractionStateChanged = { [weak entry] interacting in
+            entry?.isInteracting = interacting
         }
 
         panel.onLeftClick = { [weak self] in
@@ -238,15 +420,18 @@ public final class ThumbnailStackManager {
             entry.panel.alphaValue = fade
         }
 
-        panel.onDragEnded = { [weak self, weak entry] dx in
+        panel.onDragEnded = { [weak self, weak entry] dx, velocity in
             guard let self, let entry, !entry.isDismissing else { return }
-            if dx >= 64 {
+            if dx >= 52 || (dx >= 22 && velocity >= 5) {
                 self.dismiss(id: item.id, slideRight: true)
             } else {
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.22
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    entry.panel.animator().setFrameOrigin(entry.anchoredOrigin)
+                    entry.panel.animator().setFrame(
+                        CGRect(origin: entry.anchoredOrigin, size: entry.panel.frame.size),
+                        display: true
+                    )
                     entry.panel.animator().alphaValue = 1.0
                 }
             }
@@ -292,6 +477,7 @@ public final class ThumbnailStackManager {
         let entry = entries.remove(at: index)
         guard !entry.isDismissing else { return }
         entry.isDismissing = true
+        entry.panel.releaseCursorCapture()
 
         let panel = entry.panel
         let targetOrigin = CGPoint(
@@ -302,7 +488,7 @@ public final class ThumbnailStackManager {
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.20
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().setFrameOrigin(targetOrigin)
+            panel.animator().setFrame(CGRect(origin: targetOrigin, size: panel.frame.size), display: true)
             panel.animator().alphaValue = 0.0
         }, completionHandler: {
             Task { @MainActor in
@@ -364,16 +550,17 @@ public final class ThumbnailStackManager {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let visible = screen.visibleFrame
         let corner = settingsStore.data.thumbnailCorner
-        let margin: CGFloat = 14
-        let spacing: CGFloat = 6
+        let margin: CGFloat = 16
+        let spacing: CGFloat = 8
 
         var cursorY: CGFloat = corner.isBottom ? (visible.minY + margin) : (visible.maxY - margin)
 
         for entry in entries {
             let panelSize = entry.panel.frame.size
-            let x: CGFloat = corner.isRight
+            let rawX: CGFloat = corner.isRight
                 ? (visible.maxX - margin - panelSize.width)
                 : (visible.minX + margin)
+            let x = max(visible.minX + margin, min(visible.maxX - margin - panelSize.width, rawX))
 
             let y: CGFloat
             if corner.isBottom {
@@ -388,25 +575,34 @@ public final class ThumbnailStackManager {
             entry.anchoredOrigin = targetOrigin
 
             if entry.model.id == newlyInsertedID {
-                let startX = corner.isRight ? (targetOrigin.x + 64) : (targetOrigin.x - 64)
-                entry.panel.setFrameOrigin(CGPoint(x: startX, y: targetOrigin.y))
+                let startX = corner.isRight ? (targetOrigin.x + 48) : (targetOrigin.x - 48)
+                entry.panel.setFrame(
+                    CGRect(origin: CGPoint(x: startX, y: targetOrigin.y), size: panelSize),
+                    display: false
+                )
                 entry.panel.alphaValue = 0.0
                 entry.panel.orderFrontRegardless()
 
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.28
+                    ctx.duration = 0.26
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    entry.panel.animator().setFrameOrigin(targetOrigin)
+                    entry.panel.animator().setFrame(
+                        CGRect(origin: targetOrigin, size: panelSize),
+                        display: true
+                    )
                     entry.panel.animator().alphaValue = 1.0
                 }
             } else if animated {
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.24
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    entry.panel.animator().setFrameOrigin(targetOrigin)
+                    entry.panel.animator().setFrame(
+                        CGRect(origin: targetOrigin, size: panelSize),
+                        display: true
+                    )
                 }
             } else {
-                entry.panel.setFrameOrigin(targetOrigin)
+                entry.panel.setFrame(CGRect(origin: targetOrigin, size: panelSize), display: true)
             }
         }
     }
@@ -433,7 +629,7 @@ public final class ThumbnailStackManager {
 
         var toDismiss: [UUID] = []
         for entry in entries {
-            if entry.model.isPinned || entry.model.isHovered || entry.isDismissing {
+            if entry.model.isPinned || entry.model.isHovered || entry.isInteracting || entry.isDismissing {
                 continue
             }
             entry.remainingSeconds -= 0.1

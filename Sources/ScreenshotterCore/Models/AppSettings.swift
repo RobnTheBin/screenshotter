@@ -142,6 +142,129 @@ public enum MonthFolderFormat: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
+public enum AnimatedFormat: String, CaseIterable, Identifiable, Codable, Sendable {
+    case gif
+    case heics
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .gif: return "GIF (.gif — Universal)"
+        case .heics: return "Animated HEIC (.heics — Smallest, Apple Devices)"
+        }
+    }
+
+    public var fileExtension: String {
+        switch self {
+        case .gif: return "gif"
+        case .heics: return "heics"
+        }
+    }
+}
+
+public enum VideoScale: String, CaseIterable, Identifiable, Codable, Sendable {
+    case standard1x
+    case balanced15x
+    case nativeRetina
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .standard1x: return "1× (Smallest)"
+        case .balanced15x: return "1.5× (Balanced)"
+        case .nativeRetina: return "Native Retina"
+        }
+    }
+
+    public var maxScaleFactor: Double {
+        switch self {
+        case .standard1x: return 1.0
+        case .balanced15x: return 1.5
+        case .nativeRetina: return 4.0
+        }
+    }
+}
+
+public enum VideoCodec: String, CaseIterable, Identifiable, Codable, Sendable {
+    case hevc
+    case h264
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hevc: return "HEVC / H.265 (Smallest)"
+        case .h264: return "H.264 (Most Compatible)"
+        }
+    }
+}
+
+public enum GifQuality: String, CaseIterable, Identifiable, Codable, Sendable {
+    case compact
+    case balanced
+    case high
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .compact: return "Compact"
+        case .balanced: return "Balanced"
+        case .high: return "High"
+        }
+    }
+
+    public var maxColors: Int {
+        switch self {
+        case .compact: return 63
+        case .balanced: return 127
+        case .high: return 255
+        }
+    }
+
+    public var temporalToleranceSq: Int {
+        switch self {
+        case .compact: return 900
+        case .balanced: return 450
+        case .high: return 120
+        }
+    }
+
+    public var spatialSnapSq: Int {
+        switch self {
+        case .compact: return 650
+        case .balanced: return 300
+        case .high: return 0
+        }
+    }
+
+    public var lossyLZWDistSq: Int {
+        switch self {
+        case .compact: return 1400
+        case .balanced: return 750
+        case .high: return 150
+        }
+    }
+
+    public var allowsScrollThinning: Bool {
+        switch self {
+        case .compact: return true
+        case .balanced: return true
+        case .high: return false
+        }
+    }
+
+    public var heicCompressionQuality: Double {
+        switch self {
+        case .compact: return 0.50
+        case .balanced: return 0.65
+        case .high: return 0.80
+        }
+    }
+}
+
 public enum VideoQuality: String, CaseIterable, Identifiable, Codable, Sendable {
     case compact
     case balanced
@@ -157,12 +280,51 @@ public enum VideoQuality: String, CaseIterable, Identifiable, Codable, Sendable 
         }
     }
 
+    public var hevcQuality: Double {
+        switch self {
+        case .compact: return 0.44
+        case .balanced: return 0.56
+        case .high: return 0.70
+        }
+    }
+
+    public var maxDimension: Int {
+        switch self {
+        case .compact: return 1920
+        case .balanced: return 2560
+        case .high: return 4096
+        }
+    }
+
     public var bitsPerPixelFactor: Double {
         switch self {
-        case .compact: return 0.08
-        case .balanced: return 0.16
-        case .high: return 0.30
+        case .compact: return 0.020
+        case .balanced: return 0.040
+        case .high: return 0.080
         }
+    }
+
+    public var h264MinBitrate: Int {
+        switch self {
+        case .compact: return 350_000
+        case .balanced: return 500_000
+        case .high: return 800_000
+        }
+    }
+
+    public var h264MaxBitrate: Int {
+        switch self {
+        case .compact: return 2_500_000
+        case .balanced: return 5_500_000
+        case .high: return 12_000_000
+        }
+    }
+
+    public func h264TargetBitrate(width: Int, height: Int, fps: Int) -> Int {
+        let clampedFPS = Double(max(1, fps))
+        let effectiveFPS = min(clampedFPS, 30.0) + max(0.0, clampedFPS - 30.0) * 0.45
+        let raw = Int(Double(max(1, width) * max(1, height)) * effectiveFPS * bitsPerPixelFactor)
+        return min(h264MaxBitrate, max(h264MinBitrate, raw))
     }
 }
 
@@ -190,8 +352,96 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
 
     public var gifFPS: Int
     public var gifMaxWidth: Int
+    public var gifQuality: GifQuality
+    public var animatedFormat: AnimatedFormat
     public var videoFPS: Int
     public var videoQuality: VideoQuality
+    public var videoCodec: VideoCodec
+    public var videoScale: VideoScale
+
+    public init(
+        saveFolderPath: String,
+        monthFolderFormat: MonthFolderFormat,
+        copyToClipboard: Bool,
+        playCaptureSound: Bool,
+        showCursorInRecordings: Bool,
+        fullscreenShortcut: HotkeyCombo,
+        areaShortcut: HotkeyCombo,
+        showThumbnailOverlay: Bool,
+        thumbnailCorner: ThumbnailCorner,
+        thumbnailSize: ThumbnailSize,
+        thumbnailHideCondition: ThumbnailHideCondition,
+        thumbnailDurationSeconds: Double,
+        dismissThumbnailAfterAction: Bool,
+        maxStackedThumbnails: Int,
+        thumbnailLeftClickAction: ThumbnailMouseAction,
+        thumbnailMiddleClickAction: ThumbnailMouseAction,
+        thumbnailRightClickAction: ThumbnailMouseAction,
+        gifFPS: Int,
+        gifMaxWidth: Int,
+        gifQuality: GifQuality = .balanced,
+        animatedFormat: AnimatedFormat = .gif,
+        videoFPS: Int,
+        videoQuality: VideoQuality,
+        videoCodec: VideoCodec = .hevc,
+        videoScale: VideoScale = .balanced15x
+    ) {
+        self.saveFolderPath = saveFolderPath
+        self.monthFolderFormat = monthFolderFormat
+        self.copyToClipboard = copyToClipboard
+        self.playCaptureSound = playCaptureSound
+        self.showCursorInRecordings = showCursorInRecordings
+        self.fullscreenShortcut = fullscreenShortcut
+        self.areaShortcut = areaShortcut
+        self.showThumbnailOverlay = showThumbnailOverlay
+        self.thumbnailCorner = thumbnailCorner
+        self.thumbnailSize = thumbnailSize
+        self.thumbnailHideCondition = thumbnailHideCondition
+        self.thumbnailDurationSeconds = thumbnailDurationSeconds
+        self.dismissThumbnailAfterAction = dismissThumbnailAfterAction
+        self.maxStackedThumbnails = maxStackedThumbnails
+        self.thumbnailLeftClickAction = thumbnailLeftClickAction
+        self.thumbnailMiddleClickAction = thumbnailMiddleClickAction
+        self.thumbnailRightClickAction = thumbnailRightClickAction
+        self.gifFPS = gifFPS
+        self.gifMaxWidth = gifMaxWidth
+        self.gifQuality = gifQuality
+        self.animatedFormat = animatedFormat
+        self.videoFPS = videoFPS
+        self.videoQuality = videoQuality
+        self.videoCodec = videoCodec
+        self.videoScale = videoScale
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self.default
+        self.saveFolderPath = try container.decodeIfPresent(String.self, forKey: .saveFolderPath) ?? defaults.saveFolderPath
+        self.monthFolderFormat = try container.decodeIfPresent(MonthFolderFormat.self, forKey: .monthFolderFormat) ?? defaults.monthFolderFormat
+        self.copyToClipboard = try container.decodeIfPresent(Bool.self, forKey: .copyToClipboard) ?? defaults.copyToClipboard
+        self.playCaptureSound = try container.decodeIfPresent(Bool.self, forKey: .playCaptureSound) ?? defaults.playCaptureSound
+        self.showCursorInRecordings = try container.decodeIfPresent(Bool.self, forKey: .showCursorInRecordings) ?? defaults.showCursorInRecordings
+        self.fullscreenShortcut = try container.decodeIfPresent(HotkeyCombo.self, forKey: .fullscreenShortcut) ?? defaults.fullscreenShortcut
+        self.areaShortcut = try container.decodeIfPresent(HotkeyCombo.self, forKey: .areaShortcut) ?? defaults.areaShortcut
+        self.showThumbnailOverlay = try container.decodeIfPresent(Bool.self, forKey: .showThumbnailOverlay) ?? defaults.showThumbnailOverlay
+        self.thumbnailCorner = try container.decodeIfPresent(ThumbnailCorner.self, forKey: .thumbnailCorner) ?? defaults.thumbnailCorner
+        self.thumbnailSize = try container.decodeIfPresent(ThumbnailSize.self, forKey: .thumbnailSize) ?? defaults.thumbnailSize
+        self.thumbnailHideCondition = try container.decodeIfPresent(ThumbnailHideCondition.self, forKey: .thumbnailHideCondition) ?? defaults.thumbnailHideCondition
+        self.thumbnailDurationSeconds = try container.decodeIfPresent(Double.self, forKey: .thumbnailDurationSeconds) ?? defaults.thumbnailDurationSeconds
+        self.dismissThumbnailAfterAction = try container.decodeIfPresent(Bool.self, forKey: .dismissThumbnailAfterAction) ?? defaults.dismissThumbnailAfterAction
+        self.maxStackedThumbnails = try container.decodeIfPresent(Int.self, forKey: .maxStackedThumbnails) ?? defaults.maxStackedThumbnails
+        self.thumbnailLeftClickAction = try container.decodeIfPresent(ThumbnailMouseAction.self, forKey: .thumbnailLeftClickAction) ?? defaults.thumbnailLeftClickAction
+        self.thumbnailMiddleClickAction = try container.decodeIfPresent(ThumbnailMouseAction.self, forKey: .thumbnailMiddleClickAction) ?? defaults.thumbnailMiddleClickAction
+        self.thumbnailRightClickAction = try container.decodeIfPresent(ThumbnailMouseAction.self, forKey: .thumbnailRightClickAction) ?? defaults.thumbnailRightClickAction
+        self.gifFPS = try container.decodeIfPresent(Int.self, forKey: .gifFPS) ?? defaults.gifFPS
+        self.gifMaxWidth = try container.decodeIfPresent(Int.self, forKey: .gifMaxWidth) ?? defaults.gifMaxWidth
+        self.gifQuality = try container.decodeIfPresent(GifQuality.self, forKey: .gifQuality) ?? defaults.gifQuality
+        self.animatedFormat = try container.decodeIfPresent(AnimatedFormat.self, forKey: .animatedFormat) ?? defaults.animatedFormat
+        self.videoFPS = try container.decodeIfPresent(Int.self, forKey: .videoFPS) ?? defaults.videoFPS
+        self.videoQuality = try container.decodeIfPresent(VideoQuality.self, forKey: .videoQuality) ?? defaults.videoQuality
+        self.videoCodec = try container.decodeIfPresent(VideoCodec.self, forKey: .videoCodec) ?? defaults.videoCodec
+        self.videoScale = try container.decodeIfPresent(VideoScale.self, forKey: .videoScale) ?? defaults.videoScale
+    }
 
     public static func defaultSaveFolderPath() -> String {
         let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
@@ -217,10 +467,14 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         thumbnailLeftClickAction: .revealInFinder,
         thumbnailMiddleClickAction: .openFile,
         thumbnailRightClickAction: .copyToClipboard,
-        gifFPS: 15,
-        gifMaxWidth: 1280,
-        videoFPS: 60,
-        videoQuality: .balanced
+        gifFPS: 12,
+        gifMaxWidth: 960,
+        gifQuality: .balanced,
+        animatedFormat: .gif,
+        videoFPS: 30,
+        videoQuality: .balanced,
+        videoCodec: .hevc,
+        videoScale: .balanced15x
     )
 }
 
