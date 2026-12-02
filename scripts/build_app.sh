@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG="${1:-release}"
+APP_NAME="Screenshotter"
+BUILD_DIR="$ROOT_DIR/build"
+APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+echo "Building ${APP_NAME} (${CONFIG})..."
+cd "$ROOT_DIR"
+swift build -c "$CONFIG"
+
+BIN_PATH="$(swift build -c "$CONFIG" --show-bin-path)/${APP_NAME}"
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "Error: Built binary not found at $BIN_PATH" >&2
+  exit 1
+fi
+
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_PATH" "$MACOS_DIR/${APP_NAME}"
+chmod +x "$MACOS_DIR/${APP_NAME}"
+
+cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Screenshotter</string>
+    <key>CFBundleExecutable</key>
+    <string>Screenshotter</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.screenshotter.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Screenshotter</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Screenshotter needs Screen Recording access to capture screenshots, GIFs, and videos.</string>
+</dict>
+</plist>
+EOF
+
+# Generate AppIcon.icns from a crisp native CoreGraphics icon matching assets/icon.svg
+ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
+rm -rf "$ICONSET_DIR"
+mkdir -p "$ICONSET_DIR"
+
+swift - "$ICONSET_DIR" << 'SWIFT_ICON'
+import AppKit
+import CoreGraphics
+import Foundation
+
+let outDir = CommandLine.arguments[1]
+let sizes: [(name: String, px: Int)] = [
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024)
+]
+
+for item in sizes {
+    let s = CGFloat(item.px)
+    let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: item.px,
+        pixelsHigh: item.px,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    )!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    let ctx = NSGraphicsContext.current!.cgContext
+
+    let inset = s * 0.08
+    let rect = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
+    let radius = rect.width * 0.225
+    let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+    ctx.saveGState()
+    ctx.addPath(path)
+    ctx.clip()
+    let colors = [
+        CGColor(red: 0.02, green: 0.62, blue: 0.90, alpha: 1.0),
+        CGColor(red: 0.01, green: 0.42, blue: 0.72, alpha: 1.0)
+    ] as CFArray
+    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
+    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: s), end: CGPoint(x: 0, y: 0), options: [])
+    ctx.restoreGState()
+
+    // Subtle viewfinder corners + crisp "S" monogram
+    let font = NSFont.systemFont(ofSize: s * 0.48, weight: .semibold)
+    let attrs: [NSAttributedString.Key: Any] = [
+        .font: font,
+        .foregroundColor: NSColor.white
+    ]
+    let str = "S" as NSString
+    let strSize = str.size(withAttributes: attrs)
+    str.draw(at: CGPoint(x: (s - strSize.width) / 2, y: (s - strSize.height) / 2), withAttributes: attrs)
+
+    NSGraphicsContext.restoreGraphicsState()
+    if let png = rep.representation(using: .png, properties: [:]) {
+        try png.write(to: URL(fileURLWithPath: "\(outDir)/\(item.name)"))
+    }
+}
+SWIFT_ICON
+
+iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+rm -rf "$ICONSET_DIR"
+
+# Ad-hoc sign so macOS TCC remembers Screen Recording permission across launches
+codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+
+echo "Built app bundle: $APP_BUNDLE"
+echo "Run with: open \"$APP_BUNDLE\""
