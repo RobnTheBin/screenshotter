@@ -345,9 +345,11 @@ public final class ThumbnailStackManager {
             glassView.style = .regular
             glassView.cornerRadius = 16
             glassView.autoresizingMask = [.width, .height]
+            #if compiler(>=6.4) // macOS 27 SDK; CI may build with an older Xcode
             if #available(macOS 27.0, *) {
                 glassView.effectIsInteractive = true
             }
+            #endif
             container.addSubview(glassView)
         } else {
             let effectView = NSVisualEffectView(frame: container.bounds)

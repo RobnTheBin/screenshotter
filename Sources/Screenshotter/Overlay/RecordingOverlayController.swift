@@ -544,9 +544,11 @@ public final class RecordingOverlayController {
             glassView.style = .regular
             glassView.cornerRadius = 16
             glassView.autoresizingMask = [.width, .height]
+            #if compiler(>=6.4) // macOS 27 SDK; CI may build with an older Xcode
             if #available(macOS 27.0, *) {
                 glassView.effectIsInteractive = true
             }
+            #endif
             hosting.frame = glassView.bounds
             hosting.autoresizingMask = [.width, .height]
             glassView.contentView = hosting
