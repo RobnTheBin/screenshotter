@@ -61,6 +61,8 @@ public final class AreaSelectionOverlayController {
             frame: CGRect(origin: .zero, size: canvasSize),
             backdropImage: backdropImage
         )
+        // Snapshot windows now, before the overlay is on screen, so they match the frozen backdrop.
+        selectionView.elementDetector = ElementDetector(screen: screen)
 
         selectionView.onConfirmScreenshot = { [weak self] rect, annotations in
             guard let self else { return }

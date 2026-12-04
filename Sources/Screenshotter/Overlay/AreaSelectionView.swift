@@ -37,6 +37,7 @@ private enum DragMode {
     case none
     case creatingSelection(origin: CGPoint, canCancelOnClick: Bool)
     case pendingOutsideClickOrReselect(origin: CGPoint, cancelOnClick: Bool)
+    case pendingElementPick(origin: CGPoint, rect: CGRect)
     case movingSelection(startMouse: CGPoint, originalRect: CGRect)
     case resizingSelection(handle: ResizeHandle, startMouse: CGPoint, originalRect: CGRect)
     case drawingAnnotation(startedOutsideSelection: Bool)
@@ -93,6 +94,12 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     private var nextStepNumber: Int = 1
 
     private var currentMousePoint: CGPoint = .zero
+
+    /// Space before dragging toggles element selection: hovering highlights windows / UI elements,
+    /// left-click picks the element for editing, right-click captures it immediately.
+    var elementDetector: ElementDetector?
+    private var isElementPickMode = false
+    private var hoveredElementRect: CGRect?
     private var trackingAreaRef: NSTrackingArea?
 
     public var onConfirmScreenshot: ((CGRect, [AnnotationItem]) -> Void)?
@@ -263,7 +270,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         // 2. Dim outside the selection (or the entire screen before selection starts).
         ctx.saveGState()
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.36).cgColor)
-        if let rect = selectionRect, rect.width >= 1, rect.height >= 1 {
+        let holeRect = selectionRect ?? (isElementPickMode ? hoveredElementRect : nil)
+        if let rect = holeRect, rect.width >= 1, rect.height >= 1 {
             let path = CGMutablePath()
             path.addRect(bounds)
             path.addRect(rect)
@@ -294,7 +302,16 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // 4. Draw crosshair before a selection exists.
+        // 4. Element selection mode: highlight the hovered window / element.
+        if isElementPickMode && selectionRect == nil {
+            if let rect = hoveredElementRect {
+                drawElementHighlight(rect: rect, in: ctx)
+            }
+            drawElementPickPromptPill(in: ctx)
+            return
+        }
+
+        // 4b. Draw crosshair before a selection exists.
         if !hasCommittedSelection && selectionRect == nil {
             drawCrosshair(at: currentMousePoint, in: ctx)
             drawInitialPromptPill(in: ctx)
@@ -337,8 +354,73 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
     }
 
+    private func drawElementHighlight(rect: CGRect, in ctx: CGContext) {
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor)
+        ctx.fill(rect)
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
+        ctx.setLineWidth(3)
+        ctx.stroke(rect.insetBy(dx: 0.5, dy: 0.5))
+        ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+        ctx.setLineWidth(2)
+        ctx.stroke(rect.insetBy(dx: 1, dy: 1))
+        ctx.restoreGState()
+
+        let dimText = "\(Int(rect.width.rounded())) × \(Int(rect.height.rounded()))"
+        let badgeY = rect.minY > 34 ? rect.minY - 18 : rect.minY + 18
+        let badgeX = min(max(rect.minX + 40, 48), bounds.width - 48)
+        drawPill(text: dimText, centeredAt: CGPoint(x: badgeX, y: badgeY), fontSize: 11, in: ctx)
+    }
+
+    private func drawElementPickPromptPill(in ctx: CGContext) {
+        var text = "Element selection  •  Click Edit  •  Right-Click Capture  •  ⌥ Whole Window  •  Space Back  •  Esc Cancel"
+        if elementDetector?.canInspectElements == false {
+            text += "  •  Allow Accessibility for UI elements"
+        }
+        drawPill(
+            text: text,
+            centeredAt: CGPoint(x: bounds.midX, y: 44),
+            fontSize: 12.5,
+            in: ctx
+        )
+    }
+
+    private func setElementPickMode(_ enabled: Bool) {
+        guard enabled != isElementPickMode else { return }
+        isElementPickMode = enabled
+        if enabled {
+            elementDetector?.requestAccessibilityIfNeeded()
+            NSCursor.arrow.set()
+            updateHoveredElement(windowsOnly: NSEvent.modifierFlags.contains(.option))
+        } else {
+            hoveredElementRect = nil
+            NSCursor.crosshair.set()
+        }
+        needsDisplay = true
+    }
+
+    private func updateHoveredElement(windowsOnly: Bool) {
+        let rect = elementDetector?.rect(at: currentMousePoint, windowsOnly: windowsOnly)
+            ?? CGRect(origin: .zero, size: bounds.size)
+        if rect != hoveredElementRect {
+            hoveredElementRect = rect
+            needsDisplay = true
+        }
+    }
+
+    /// Turns the element rect into a regular committed selection with the editing toolbar.
+    private func commitElementSelection(_ rect: CGRect) {
+        isElementPickMode = false
+        hoveredElementRect = nil
+        selectionRect = rect
+        hasCommittedSelection = true
+        toolbarModel.statusMessage = nil
+        positionToolbar()
+        needsDisplay = true
+    }
+
     private func drawInitialPromptPill(in ctx: CGContext) {
-        let text = "Drag to select area  •  G GIF  •  V Video  •  Enter / Right-Click Confirm  •  Esc Cancel"
+        let text = "Drag to select area  •  Space Select Element  •  G GIF  •  V Video  •  Enter / Right-Click Confirm  •  Esc Cancel"
         drawPill(
             text: text,
             centeredAt: CGPoint(x: bounds.midX, y: 44),
@@ -851,6 +933,11 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
     public override func mouseMoved(with event: NSEvent) {
         currentMousePoint = convert(event.locationInWindow, from: nil)
+        if isElementPickMode {
+            NSCursor.arrow.set()
+            updateHoveredElement(windowsOnly: event.modifierFlags.contains(.option))
+            return
+        }
         updateCursor(for: currentMousePoint)
         if !hasCommittedSelection {
             needsDisplay = true
@@ -952,6 +1039,14 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         // Take keyboard focus back from the style bar's size field (if it had it).
         if activeTextField == nil, window?.firstResponder !== self {
             window?.makeFirstResponder(self)
+        }
+
+        if isElementPickMode && !hasCommittedSelection {
+            updateHoveredElement(windowsOnly: event.modifierFlags.contains(.option))
+            if let rect = hoveredElementRect {
+                dragMode = .pendingElementPick(origin: point, rect: rect)
+            }
+            return
         }
 
         if !hasCommittedSelection {
@@ -1153,6 +1248,18 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         case .none:
             break
 
+        case .pendingElementPick(let origin, _):
+            // Dragging in element mode falls back to drawing a regular area.
+            guard hypot(point.x - origin.x, point.y - origin.y) >= 6 else { return }
+            isElementPickMode = false
+            hoveredElementRect = nil
+            NSCursor.crosshair.set()
+            let minX = min(origin.x, point.x)
+            let minY = min(origin.y, point.y)
+            selectionRect = CGRect(x: minX, y: minY, width: max(origin.x, point.x) - minX, height: max(origin.y, point.y) - minY)
+            dragMode = .creatingSelection(origin: origin, canCancelOnClick: false)
+            needsDisplay = true
+
         case .pendingOutsideClickOrReselect(let origin, _):
             guard hypot(point.x - origin.x, point.y - origin.y) >= 6 else { return }
             selectedAnnotationIDs.removeAll()
@@ -1319,6 +1426,9 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
                 onCancel?()
             }
 
+        case .pendingElementPick(_, let rect):
+            commitElementSelection(rect)
+
         case .movingSelection, .resizingSelection:
             positionToolbar()
             needsDisplay = true
@@ -1383,8 +1493,25 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         }
     }
 
+    public override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        if isElementPickMode && !hasCommittedSelection {
+            updateHoveredElement(windowsOnly: event.modifierFlags.contains(.option))
+        }
+    }
+
     public override func rightMouseDown(with event: NSEvent) {
         commitActiveTextFieldIfNeeded()
+        if isElementPickMode && !hasCommittedSelection {
+            currentMousePoint = convert(event.locationInWindow, from: nil)
+            updateHoveredElement(windowsOnly: event.modifierFlags.contains(.option))
+            if let rect = hoveredElementRect {
+                isElementPickMode = false
+                selectionRect = rect
+                confirmScreenshot()
+            }
+            return
+        }
         if hasCommittedSelection {
             confirmScreenshot()
         } else {
@@ -1422,6 +1549,14 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
             }
         }
 
+        // Space before any selection toggles element selection mode.
+        if event.keyCode == 49, mods.isEmpty, !hasCommittedSelection, !event.isARepeat {
+            if case .none = dragMode {
+                setElementPickMode(!isElementPickMode)
+            }
+            return
+        }
+
         // Escape: cancel
         if event.keyCode == 53 {
             onCancel?()
@@ -1438,6 +1573,10 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
 
         // Enter / Return: confirm screenshot
         if event.keyCode == 36 || event.keyCode == 76 {
+            if isElementPickMode && !hasCommittedSelection, let rect = hoveredElementRect {
+                isElementPickMode = false
+                selectionRect = rect
+            }
             confirmScreenshot()
             return
         }

@@ -10,6 +10,7 @@ A modern, macOS-native screen capture, annotation, and GIF/video recording utili
 - **Monthly Organized Storage** — Saves all screenshots, GIFs, and videos into automatic monthly subfolders (`yyyy-MM`, `yyyy/MM`, or `yyyy-MM (MMMM)`) inside your chosen Preferences folder (default `~/Pictures/Screenshotter`).
 - **Area Capture + Live Annotation Editor** (`⌃⇧4` by default):
   - Draw a selection rectangle, then resize via 8 handles, drag to reposition, or nudge pixel-by-pixel with arrow keys (`Shift + Arrow` for 10pt).
+  - **Element Selection** — press `Space` before dragging to hover-highlight windows and UI elements. **Left-click** picks the element and opens the usual editor; **Right-click** (or Enter) captures it immediately. Hold `⌥` to snap to the whole window; dragging still draws a regular area; `Space` again returns to the crosshair. Detecting individual UI elements (not just windows) needs **Accessibility** permission, which is requested the first time you use it.
   - Built-in single-key annotation tools:
     - `A` — Arrow
     - `F` — Freehand drawing
