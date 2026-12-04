@@ -88,7 +88,20 @@ public final class AreaSelectionOverlayController {
             completion(.cancelled)
         }
 
-        overlayWindow.contentView = selectionView
+        // The backdrop is shown as layer contents (GPU-composited, zero-copy for the IOSurface-backed
+        // capture) instead of being redrawn by the selection view on every frame.
+        let container = NSView(frame: CGRect(origin: .zero, size: canvasSize))
+        container.wantsLayer = true
+        if let layer = container.layer {
+            layer.contents = backdropImage
+            layer.contentsGravity = .resize
+            layer.contentsScale = screen.backingScaleFactor
+            layer.isOpaque = true
+        }
+        selectionView.autoresizingMask = [.width, .height]
+        container.addSubview(selectionView)
+
+        overlayWindow.contentView = container
         self.window = overlayWindow
         overlayWindow.displayIfNeeded()
 

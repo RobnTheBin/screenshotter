@@ -257,12 +257,8 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
     public override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // 1. Draw the frozen Retina backdrop right-side up in flipped coordinates.
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: bounds.height)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(backdropImage, in: CGRect(origin: .zero, size: bounds.size))
-        ctx.restoreGState()
+        // 1. The frozen Retina backdrop is composited by a layer behind this view
+        //    (see AreaSelectionOverlayController), so it never costs a CPU redraw.
 
         // 2. Dim outside the selection (or the entire screen before selection starts).
         ctx.saveGState()

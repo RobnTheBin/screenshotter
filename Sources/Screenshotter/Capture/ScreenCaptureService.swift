@@ -39,7 +39,52 @@ public extension NSScreen {
 
 @MainActor
 public final class ScreenCaptureService {
-    public init() {}
+    /// Content filters keyed by display. Querying `SCShareableContent` is the slowest part of a
+    /// still capture (tens to hundreds of ms), and displays rarely change, so we reuse filters.
+    private var cachedFilters: [CGDirectDisplayID: SCContentFilter] = [:]
+    private var prewarmTask: Task<Void, Never>?
+    private var screenObserver: NSObjectProtocol?
+
+    public init() {
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.invalidateFilterCache()
+                self?.prewarm()
+            }
+        }
+    }
+
+    /// Builds content filters for every screen ahead of time so the first capture is instant.
+    public func prewarm() {
+        guard hasScreenRecordingPermission(), prewarmTask == nil else { return }
+        prewarmTask = Task { @MainActor [weak self] in
+            defer { self?.prewarmTask = nil }
+            for screen in NSScreen.screens {
+                _ = try? await self?.cachedFilter(for: screen)
+            }
+        }
+    }
+
+    public func invalidateFilterCache() {
+        cachedFilters.removeAll()
+    }
+
+    private func cachedFilter(for screen: NSScreen) async throws -> SCContentFilter {
+        if let id = screen.displayID, let filter = cachedFilters[id] {
+            return filter
+        }
+        let (display, filter, excludesSelf) = try await buildContentFilter(for: screen)
+        // Only cache a filter that excludes our own windows (thumbnails, HUDs). If the app wasn't
+        // listed yet, use this filter once and look again next time.
+        if excludesSelf {
+            cachedFilters[display.displayID] = filter
+        }
+        return filter
+    }
 
     public func hasScreenRecordingPermission() -> Bool {
         CGPreflightScreenCaptureAccess()
@@ -51,6 +96,11 @@ public final class ScreenCaptureService {
     }
 
     public func makeContentFilter(for screen: NSScreen) async throws -> (SCDisplay, SCContentFilter) {
+        let (display, filter, _) = try await buildContentFilter(for: screen)
+        return (display, filter)
+    }
+
+    private func buildContentFilter(for screen: NSScreen) async throws -> (SCDisplay, SCContentFilter, Bool) {
         guard let targetDisplayID = screen.displayID else {
             throw ScreenCaptureError.displayNotFound
         }
@@ -76,11 +126,24 @@ public final class ScreenCaptureService {
             excludingApplications: ownApps,
             exceptingWindows: []
         )
-        return (display, filter)
+        return (display, filter, !ownApps.isEmpty)
     }
 
     public func captureDisplay(_ screen: NSScreen, showsCursor: Bool = false) async throws -> CGImage {
-        let (_, filter) = try await makeContentFilter(for: screen)
+        let usedCache = screen.displayID.map { cachedFilters[$0] != nil } ?? false
+        let filter = try await cachedFilter(for: screen)
+        do {
+            return try await captureImage(screen, filter: filter, showsCursor: showsCursor)
+        } catch {
+            // A cached filter can go stale (display reconfigured); retry once with a fresh one.
+            guard usedCache else { throw error }
+            invalidateFilterCache()
+            let fresh = try await cachedFilter(for: screen)
+            return try await captureImage(screen, filter: fresh, showsCursor: showsCursor)
+        }
+    }
+
+    private func captureImage(_ screen: NSScreen, filter: SCContentFilter, showsCursor: Bool) async throws -> CGImage {
         let scale = screen.backingScaleFactor
         let config = SCStreamConfiguration()
         config.width = max(1, Int((screen.frame.width * scale).rounded()))

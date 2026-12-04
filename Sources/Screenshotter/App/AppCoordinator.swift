@@ -21,7 +21,8 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var isRecording: Bool = false
     @Published public private(set) var activeBackgroundExports: Int = 0
 
-    public var onDismissPopover: (() -> Void)?
+    /// Closes the menu bar popover. Returns `true` if it was actually open.
+    public var onDismissPopover: (() -> Bool)?
     public var onRecordingStateChanged: ((Bool) -> Void)?
 
     private var settingsWindow: NSWindow?
@@ -40,6 +41,7 @@ public final class AppCoordinator: ObservableObject {
         storageManager.ensureBaseFolderExists(at: settingsStore.saveFolderURL)
 
         configureBindings()
+        captureService.prewarm()
     }
 
     private func configureBindings() {
@@ -75,6 +77,9 @@ public final class AppCoordinator: ObservableObject {
 
     public func refreshPermissionState() {
         hasScreenPermission = captureService.hasScreenRecordingPermission()
+        if hasScreenPermission {
+            captureService.prewarm()
+        }
     }
 
     public func requestScreenPermissionAndOpenSettings() {
@@ -88,7 +93,7 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - Capture Entry Points
 
     public func triggerFullScreenCapture() {
-        onDismissPopover?()
+        let popoverWasShown = onDismissPopover?() ?? false
 
         guard recordingEngine.state == .idle else {
             NSSound.beep()
@@ -103,7 +108,9 @@ public final class AppCoordinator: ObservableObject {
 
         Task { @MainActor in
             // Brief delay so popover closes cleanly before capturing
-            try? await Task.sleep(for: .milliseconds(90))
+            if popoverWasShown {
+                try? await Task.sleep(for: .milliseconds(90))
+            }
             do {
                 let image = try await captureService.captureDisplay(targetScreen, showsCursor: false)
                 refreshPermissionState()
@@ -121,7 +128,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func triggerAreaCapture() {
-        onDismissPopover?()
+        let popoverWasShown = onDismissPopover?() ?? false
 
         // If already recording, treat shortcut as finishing current recording or ignore
         guard recordingEngine.state == .idle else {
@@ -137,7 +144,10 @@ public final class AppCoordinator: ObservableObject {
         let targetScreen = NSScreen.screenUnderMouse
 
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
+            // Only wait when the popover was open, so it is gone before we grab the backdrop.
+            if popoverWasShown {
+                try? await Task.sleep(for: .milliseconds(90))
+            }
             guard let self else { return }
             do {
                 let backdrop = try await self.captureService.captureDisplay(targetScreen, showsCursor: false)
@@ -339,7 +349,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func openSettings() {
-        onDismissPopover?()
+        _ = onDismissPopover?()
         refreshPermissionState()
 
         if let existing = settingsWindow {

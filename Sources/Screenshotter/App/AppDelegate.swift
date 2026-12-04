@@ -17,7 +17,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         setupPopover(coordinator: coordinator)
 
         coordinator.onDismissPopover = { [weak self] in
-            self?.popover?.performClose(nil)
+            guard let popover = self?.popover, popover.isShown else { return false }
+            popover.performClose(nil)
+            return true
         }
 
         coordinator.onRecordingStateChanged = { [weak self] recording in
