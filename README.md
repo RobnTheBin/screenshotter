@@ -2,49 +2,49 @@
 
 # Screenshotter
 
-A modern, macOS-native screen capture, annotation, and GIF/video recording utility inspired by ShareX's workflow and CleanShot's floating previews.
+A fast, native macOS app for screenshots, annotations, GIFs and screen recordings.
+
+**[⬇️ Download the latest release](https://github.com/RobnTheBin/screenshotter/releases/latest)** · macOS 14+ · Apple Silicon & Intel
 
 ## Features
 
-- **Full Screen Capture** (`⌃⇧3` by default) — Captures the display under your cursor at full Retina resolution via `ScreenCaptureKit`.
-- **Monthly Organized Storage** — Saves all screenshots, GIFs, and videos into automatic monthly subfolders (`yyyy-MM`, `yyyy/MM`, or `yyyy-MM (MMMM)`) inside your chosen Preferences folder (default `~/Pictures/Screenshotter`).
-- **Area Capture + Live Annotation Editor** (`⌃⇧4` by default):
-  - Draw a selection rectangle, then resize via 8 handles, drag to reposition, or nudge pixel-by-pixel with arrow keys (`Shift + Arrow` for 10pt).
-  - **Element Selection** — press `Space` before dragging to hover-highlight windows and UI elements. **Left-click** picks the element and opens the usual editor; **Right-click** (or Enter) captures it immediately. Hold `⌥` to snap to the whole window; dragging still draws a regular area; `Space` again returns to the crosshair. Detecting individual UI elements (not just windows) needs **Accessibility** permission, which is requested the first time you use it.
-  - Built-in single-key annotation tools:
-    - `A` — Arrow
-    - `F` — Freehand drawing
-    - `R` — Rectangle (hold `Shift` for square)
-    - `C` — Circle / Ellipse (hold `Shift` for circle)
-    - `T` — Inline Text
-    - `L` — Straight Line (hold `Shift` for 45° snap)
-    - `H` — Highlighter
-    - `B` — Pixelate / Blur redaction
-    - `N` — Numbered Step Badge (`1`, `2`, `3`…)
-    - `S` — Adjust / move area
-    - `⌘Z` / `⇧⌘Z` — Undo / Redo
-  - Confirm with **Enter** or **Right-Click**.
-- **Unified GIF & Video Recording inside the Area Tool**:
-  - `G` — Start recording an animated **GIF** of the selected area; press `G` again to **pause / resume**.
-  - `V` — Start recording an H.264 **MP4 Video** of the selected area; press `V` again to **pause / resume** (timestamps adjust seamlessly with no frozen gaps).
-  - Finalize with **Enter** or **Right-Click** (or via the floating Recording HUD).
-- **Stacked Floating Thumbnail Overlay**:
-  - Multiple captures stack vertically in your chosen corner (default Bottom Right).
-  - Customizable visibility toggle, corner placement, card size, stack limit, auto-hide duration, and hide conditions (timeout, manual only, or app switch).
-  - **Drag right** on any thumbnail to dismiss it smoothly; hover to pause auto-hide.
-  - Customizable **Left-Click** (default: Reveal in Finder), **Middle-Click** (default: Open File), and **Right-Click** (default: Copy to Clipboard) actions, plus quick-action buttons (Copy, Reveal, Pin, Move to Trash) and automatic clipboard copying.
+- **Full-screen & area capture** — `⌃⇧3` / `⌃⇧4`, with window and UI element picking (`Space`)
+- **Built-in annotation** — arrows, shapes, text, highlighter, blur, numbered steps
+- **GIF & MP4 recording** — press `G` or `V` inside the area tool
+- **Floating previews** — copy, reveal, pin or drag captures straight from the corner of your screen
+- **Tidy storage** — captures saved into monthly folders (default `~/Pictures/Screenshotter`)
 
-## Build & Run
+## Install
+
+1. Download the `.dmg` from [Releases](https://github.com/RobnTheBin/screenshotter/releases/latest) and drag **Screenshotter** into Applications.
+2. The app isn't notarized yet, so the first launch is blocked. Go to **System Settings → Privacy & Security** and click **Open Anyway**
+   (or run `xattr -dr com.apple.quarantine /Applications/Screenshotter.app`).
+3. Grant **Screen Recording** permission when asked.
+
+<details>
+<summary><b>Keyboard shortcuts</b></summary>
+
+| Key | Action |
+| --- | --- |
+| `⌃⇧3` | Capture full screen |
+| `⌃⇧4` | Capture area |
+| `Space` | Pick a window / UI element (hold `⌥` for whole window) |
+| `A` `F` `R` `C` `L` | Arrow, freehand, rectangle, circle, line |
+| `T` `H` `B` `N` | Text, highlighter, blur, numbered step |
+| `S` | Adjust / move area (arrow keys nudge) |
+| `G` / `V` | Record GIF / MP4 (press again to pause) |
+| `⌘Z` / `⇧⌘Z` | Undo / redo |
+| `Enter` or right-click | Confirm |
+
+</details>
+
+## Build from source
 
 ```bash
 ./scripts/build_app.sh release
 open build/Screenshotter.app
 ```
 
-> **Note:** On first capture, macOS will prompt for **Screen Recording** permission in *System Settings → Privacy & Security → Screen & System Audio Recording*.
+Run tests with `swift test` (with only Command Line Tools installed, add `-Xswiftc -load-resolved-plugin -Xswiftc '/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib##TestingMacros'`).
 
-## Run Tests
-
-```bash
-swift test -Xswiftc -load-resolved-plugin -Xswiftc '/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib##TestingMacros'
-```
+To publish a release, push a tag like `v1.0.0` — GitHub Actions builds the universal DMG and attaches it to the release.

@@ -10,23 +10,52 @@ CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "Building ${APP_NAME} (${CONFIG})..."
-cd "$ROOT_DIR"
-swift build -c "$CONFIG"
+# Optional overrides (used by CI release builds):
+#   APP_VERSION   - CFBundleShortVersionString (default 1.0.0)
+#   BUILD_NUMBER  - CFBundleVersion (default 1)
+#   ARCHS         - space-separated architectures, e.g. "arm64 x86_64" for a
+#                   universal binary (default: host architecture only)
+APP_VERSION="${APP_VERSION:-1.0.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+ARCHS="${ARCHS:-}"
 
-BIN_PATH="$(swift build -c "$CONFIG" --show-bin-path)/${APP_NAME}"
-if [[ ! -x "$BIN_PATH" ]]; then
-  echo "Error: Built binary not found at $BIN_PATH" >&2
-  exit 1
-fi
+echo "Building ${APP_NAME} ${APP_VERSION} (${CONFIG})..."
+cd "$ROOT_DIR"
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$BIN_PATH" "$MACOS_DIR/${APP_NAME}"
+if [[ -z "$ARCHS" ]]; then
+  swift build -c "$CONFIG"
+  BIN_PATH="$(swift build -c "$CONFIG" --show-bin-path)/${APP_NAME}"
+  if [[ ! -x "$BIN_PATH" ]]; then
+    echo "Error: Built binary not found at $BIN_PATH" >&2
+    exit 1
+  fi
+  cp "$BIN_PATH" "$MACOS_DIR/${APP_NAME}"
+else
+  ARCH_TMP_DIR="$(mktemp -d)"
+  ARCH_BINS=()
+  for ARCH in $ARCHS; do
+    echo "Building for ${ARCH}..."
+    swift build -c "$CONFIG" --arch "$ARCH"
+    ARCH_BIN="$(swift build -c "$CONFIG" --arch "$ARCH" --show-bin-path)/${APP_NAME}"
+    if [[ ! -x "$ARCH_BIN" ]]; then
+      echo "Error: Built binary not found at $ARCH_BIN" >&2
+      exit 1
+    fi
+    # Newer SwiftPM versions share one output directory across architectures,
+    # so copy each slice out before building the next one.
+    cp "$ARCH_BIN" "$ARCH_TMP_DIR/${APP_NAME}-${ARCH}"
+    ARCH_BINS+=("$ARCH_TMP_DIR/${APP_NAME}-${ARCH}")
+  done
+  lipo -create "${ARCH_BINS[@]}" -output "$MACOS_DIR/${APP_NAME}"
+  rm -rf "$ARCH_TMP_DIR"
+  lipo -info "$MACOS_DIR/${APP_NAME}"
+fi
 chmod +x "$MACOS_DIR/${APP_NAME}"
 
-cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
+cat > "$CONTENTS_DIR/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -48,9 +77,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
