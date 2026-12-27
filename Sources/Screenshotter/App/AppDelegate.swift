@@ -13,6 +13,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        LeftoverIndicatorProcesses.terminateAfterUpdate()
+
         let coordinator = AppCoordinator()
         self.coordinator = coordinator
 

@@ -27,8 +27,12 @@ final class RecordingLiveActivity {
             }
         }
 
-        let deadline = Date().addingTimeInterval(0.4)
-        repeat {
+        for _ in 0..<50 where !NSApp.isActive {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        // macOS blocks apps that ask too often for several seconds, so leave time between attempts.
+        for _ in 0..<4 {
             do {
                 _ = try Activity.request(
                     attributes: ScreenRecordingAttributes(startDate: Date()),
@@ -37,12 +41,12 @@ final class RecordingLiveActivity {
                 isShown = true
                 return true
             } catch ActivityAuthorizationError.visibility {
-                // Not in the foreground yet.
-                try? await Task.sleep(for: .milliseconds(25))
+                // The system hasn't registered us as the foreground app yet.
+                try? await Task.sleep(for: .milliseconds(120))
             } catch {
                 return false
             }
-        } while Date() < deadline
+        }
         #endif
         return false
     }
