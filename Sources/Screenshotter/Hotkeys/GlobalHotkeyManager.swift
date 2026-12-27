@@ -5,6 +5,7 @@ import ScreenshotterCore
 public enum HotkeyAction: UInt32, Sendable {
     case fullscreenCapture = 1
     case areaCapture = 2
+    case screenRecording = 3
 }
 
 @MainActor
@@ -24,17 +25,19 @@ public final class GlobalHotkeyManager {
     public func start(
         fullscreen: HotkeyCombo,
         area: HotkeyCombo,
+        recording: HotkeyCombo,
         onTrigger: @escaping (HotkeyAction) -> Void
     ) {
         self.onTrigger = onTrigger
         installHandlerIfNeeded()
-        updateShortcuts(fullscreen: fullscreen, area: area)
+        updateShortcuts(fullscreen: fullscreen, area: area, recording: recording)
     }
 
-    public func updateShortcuts(fullscreen: HotkeyCombo, area: HotkeyCombo) {
+    public func updateShortcuts(fullscreen: HotkeyCombo, area: HotkeyCombo, recording: HotkeyCombo) {
         unregisterAll()
         register(combo: fullscreen, action: .fullscreenCapture)
         register(combo: area, action: .areaCapture)
+        register(combo: recording, action: .screenRecording)
     }
 
     public func stop() {

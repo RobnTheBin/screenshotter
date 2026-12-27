@@ -1981,6 +1981,13 @@ public final class AreaSelectionView: NSView, NSTextFieldDelegate {
         onConfirmScreenshot?(rect, annotations)
     }
 
+    /// Starts a video recording of the drawn area. Returns `false` if nothing has been drawn.
+    func recordSelection() -> Bool {
+        guard selectionRect != nil else { return false }
+        triggerRecording(.video)
+        return true
+    }
+
     private func triggerRecording(_ mode: RecordingMode) {
         commitActiveTextFieldIfNeeded()
         guard let rect = selectionRect, hasCommittedSelection, rect.width >= 12, rect.height >= 12 else {

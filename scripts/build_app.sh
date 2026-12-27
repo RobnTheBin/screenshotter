@@ -22,11 +22,23 @@ ARCHS="${ARCHS:-}"
 echo "Building ${APP_NAME} ${APP_VERSION} (${CONFIG})..."
 cd "$ROOT_DIR"
 
+# The Dynamic Island recording indicator needs the macOS 27.3 SDK. Older toolchains (e.g. CI)
+# build without it and the app falls back to the red corner circle.
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+LIVE_ACTIVITY=0
+SWIFT_FLAGS=()
+if [[ "$(printf '27.3\n%s\n' "$SDK_VERSION" | sort -V | head -n 1)" == "27.3" ]]; then
+  LIVE_ACTIVITY=1
+  SWIFT_FLAGS=(-Xswiftc -DNATIVE_LIVE_ACTIVITY -Xlinker -weak_framework -Xlinker ActivityKit)
+else
+  echo "macOS SDK ${SDK_VERSION} < 27.3: building without the Dynamic Island indicator"
+fi
+
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 if [[ -z "$ARCHS" ]]; then
-  swift build -c "$CONFIG"
+  swift build -c "$CONFIG" ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
   BIN_PATH="$(swift build -c "$CONFIG" --show-bin-path)/${APP_NAME}"
   if [[ ! -x "$BIN_PATH" ]]; then
     echo "Error: Built binary not found at $BIN_PATH" >&2
@@ -38,7 +50,7 @@ else
   ARCH_BINS=()
   for ARCH in $ARCHS; do
     echo "Building for ${ARCH}..."
-    swift build -c "$CONFIG" --arch "$ARCH"
+    swift build -c "$CONFIG" --arch "$ARCH" ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
     ARCH_BIN="$(swift build -c "$CONFIG" --arch "$ARCH" --show-bin-path)/${APP_NAME}"
     if [[ ! -x "$ARCH_BIN" ]]; then
       echo "Error: Built binary not found at $ARCH_BIN" >&2
@@ -84,6 +96,8 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
@@ -91,6 +105,62 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
 </dict>
 </plist>
 EOF
+
+WIDGET_BUNDLE="$CONTENTS_DIR/PlugIns/RecordingActivityWidget.appex"
+if [[ "$LIVE_ACTIVITY" == 1 ]]; then
+  echo "Building Dynamic Island extension..."
+  mkdir -p "$WIDGET_BUNDLE/Contents/MacOS"
+  WIDGET_TMP_DIR="$(mktemp -d)"
+  WIDGET_BINS=()
+  for ARCH in ${ARCHS:-$(uname -m)}; do
+    xcrun --sdk macosx swiftc -O -swift-version 6 -parse-as-library -application-extension \
+      -target "${ARCH}-apple-macos27.3" -D NATIVE_LIVE_ACTIVITY \
+      -module-name RecordingActivityWidget \
+      -Xlinker -e -Xlinker _NSExtensionMain \
+      "$ROOT_DIR/Sources/Screenshotter/Overlay/RecordingActivityAttributes.swift" \
+      "$ROOT_DIR/Sources/RecordingActivityWidget/RecordingActivityWidget.swift" \
+      -o "$WIDGET_TMP_DIR/$ARCH"
+    WIDGET_BINS+=("$WIDGET_TMP_DIR/$ARCH")
+  done
+  lipo -create "${WIDGET_BINS[@]}" -output "$WIDGET_BUNDLE/Contents/MacOS/RecordingActivityWidget"
+  rm -rf "$WIDGET_TMP_DIR"
+
+  cat > "$WIDGET_BUNDLE/Contents/Info.plist" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Screenshotter</string>
+    <key>CFBundleExecutable</key>
+    <string>RecordingActivityWidget</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.screenshotter.app.recording-activity</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>RecordingActivityWidget</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VERSION}</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>CFBundleVersion</key>
+    <string>${BUILD_NUMBER}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>27.3</string>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key>
+        <string>com.apple.widgetkit-extension</string>
+    </dict>
+</dict>
+</plist>
+EOF
+fi
 
 # Generate AppIcon.icns from a crisp native CoreGraphics icon matching assets/icon.svg
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
@@ -175,6 +245,14 @@ rm -rf "$ICONSET_DIR"
 SIGN_KEYCHAIN="$HOME/.config/screenshotter/signing.keychain-db"
 SIGN_PASS_FILE="$HOME/.config/screenshotter/signing.pass"
 
+# Signs inside out; `codesign --deep` would drop the sandbox entitlement widget extensions require.
+sign_app() {
+  if [[ -d "$WIDGET_BUNDLE" ]]; then
+    codesign --force "$@" --entitlements "$ROOT_DIR/scripts/widget.entitlements" "$WIDGET_BUNDLE"
+  fi
+  codesign --force "$@" "$APP_BUNDLE"
+}
+
 find_local_dev_hash() {
   security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null \
     | sed -En 's/^[[:space:]]*[0-9]+\) ([0-9A-Fa-f]{40}) "Screenshotter Dev".*/\1/p' \
@@ -183,7 +261,7 @@ find_local_dev_hash() {
 
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   echo "Signing with identity: ${CODESIGN_IDENTITY}"
-  codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+  sign_app --sign "$CODESIGN_IDENTITY"
 else
   VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
   DEV_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | sed -En 's/.*"((Apple Development|Developer ID Application):[^"]*)".*/\1/p' | head -n 1 || true)"
@@ -193,7 +271,7 @@ else
 
   if [[ -n "$DEV_IDENTITY" ]]; then
     echo "Signing with identity: ${DEV_IDENTITY}"
-    codesign --force --deep --sign "$DEV_IDENTITY" "$APP_BUNDLE"
+    sign_app --sign "$DEV_IDENTITY"
   else
     if [[ ! -f "$SIGN_KEYCHAIN" || ! -f "$SIGN_PASS_FILE" ]]; then
       "$ROOT_DIR/scripts/setup_signing_cert.sh"
@@ -211,10 +289,10 @@ else
 
     if [[ -n "$SIGN_IDENTITY" ]]; then
       echo "Signing with local certificate 'Screenshotter Dev' (${SIGN_IDENTITY})"
-      codesign --force --deep --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+      sign_app --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_IDENTITY"
     else
       echo "Signing with identity: -"
-      codesign --force --deep --sign - "$APP_BUNDLE"
+      sign_app --sign -
     fi
   fi
 fi

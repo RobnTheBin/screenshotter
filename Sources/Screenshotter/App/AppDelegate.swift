@@ -29,6 +29,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         coordinator?.recordingOverlayController.dismiss()
+        coordinator?.fullScreenIndicator.dismissBeforeQuitting()
         coordinator?.hotkeyManager.stop()
     }
 
@@ -116,6 +117,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         areaItem.target = self
         menu.addItem(areaItem)
 
+        let recordTitle = coordinator.isRecording ? "Finish Recording" : "Record Full Screen"
+        let recordItem = NSMenuItem(
+            title: "\(recordTitle) (\(coordinator.settingsStore.data.recordingShortcut.displayString))",
+            action: #selector(menuToggleRecording),
+            keyEquivalent: ""
+        )
+        recordItem.target = self
+        menu.addItem(recordItem)
+
         menu.addItem(.separator())
 
         let folderItem = NSMenuItem(
@@ -155,6 +165,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuCaptureArea() {
         coordinator?.triggerAreaCapture()
+    }
+
+    @objc private func menuToggleRecording() {
+        coordinator?.toggleScreenRecording()
     }
 
     @objc private func menuOpenFolder() {

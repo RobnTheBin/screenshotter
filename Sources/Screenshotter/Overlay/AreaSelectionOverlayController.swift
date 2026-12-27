@@ -20,6 +20,7 @@ public enum AreaSelectionOutcome: Sendable {
 @MainActor
 public final class AreaSelectionOverlayController {
     private var window: NSWindow?
+    private weak var selectionView: AreaSelectionView?
     private let renderer = AnnotationRenderer()
 
     public init() {}
@@ -105,6 +106,7 @@ public final class AreaSelectionOverlayController {
 
         overlayWindow.contentView = container
         self.window = overlayWindow
+        self.selectionView = selectionView
         overlayWindow.displayIfNeeded()
 
         NSAnimationContext.runAnimationGroup { ctx in
@@ -115,6 +117,11 @@ public final class AreaSelectionOverlayController {
             overlayWindow.makeFirstResponder(selectionView)
         }
         NSCursor.crosshair.set()
+    }
+
+    /// Records the drawn area, if there is one. Returns `false` if nothing has been drawn.
+    public func recordSelection() -> Bool {
+        selectionView?.recordSelection() ?? false
     }
 
     public func dismiss() {

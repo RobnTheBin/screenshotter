@@ -14,6 +14,7 @@ public final class AppCoordinator: ObservableObject {
     public let hotkeyManager: GlobalHotkeyManager
     public let areaOverlayController: AreaSelectionOverlayController
     public let recordingOverlayController: RecordingOverlayController
+    public let fullScreenIndicator: FullScreenRecordingIndicator
     public let thumbnailManager: ThumbnailStackManager
 
     @Published public private(set) var recentCaptures: [CaptureItem] = []
@@ -26,6 +27,8 @@ public final class AppCoordinator: ObservableObject {
     public var onRecordingStateChanged: ((Bool) -> Void)?
 
     private var settingsWindow: NSWindow?
+    /// Covers the async gap between requesting a recording and the engine reporting it as active.
+    private var isStartingRecording = false
 
     public init() {
         self.settingsStore = SettingsStore()
@@ -35,6 +38,7 @@ public final class AppCoordinator: ObservableObject {
         self.hotkeyManager = GlobalHotkeyManager()
         self.areaOverlayController = AreaSelectionOverlayController()
         self.recordingOverlayController = RecordingOverlayController()
+        self.fullScreenIndicator = FullScreenRecordingIndicator()
         self.thumbnailManager = ThumbnailStackManager(settingsStore: settingsStore)
 
         self.hasScreenPermission = captureService.hasScreenRecordingPermission()
@@ -49,7 +53,8 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return }
             self.hotkeyManager.updateShortcuts(
                 fullscreen: newData.fullscreenShortcut,
-                area: newData.areaShortcut
+                area: newData.areaShortcut,
+                recording: newData.recordingShortcut
             )
             self.thumbnailManager.relayoutForSettingsChange()
         }
@@ -64,13 +69,16 @@ public final class AppCoordinator: ObservableObject {
 
         hotkeyManager.start(
             fullscreen: settingsStore.data.fullscreenShortcut,
-            area: settingsStore.data.areaShortcut
+            area: settingsStore.data.areaShortcut,
+            recording: settingsStore.data.recordingShortcut
         ) { [weak self] action in
             switch action {
             case .fullscreenCapture:
                 self?.triggerFullScreenCapture()
             case .areaCapture:
                 self?.triggerAreaCapture()
+            case .screenRecording:
+                self?.toggleScreenRecording()
             }
         }
     }
@@ -130,8 +138,7 @@ public final class AppCoordinator: ObservableObject {
     public func triggerAreaCapture() {
         let popoverWasShown = onDismissPopover?() ?? false
 
-        // If already recording, treat shortcut as finishing current recording or ignore
-        guard recordingEngine.state == .idle else {
+        guard recordingEngine.state == .idle, !isStartingRecording else {
             NSSound.beep()
             return
         }
@@ -152,6 +159,8 @@ public final class AppCoordinator: ObservableObject {
             do {
                 let backdrop = try await self.captureService.captureDisplay(targetScreen, showsCursor: false)
                 self.refreshPermissionState()
+                // A recording may have been started while the backdrop was being captured.
+                guard self.recordingEngine.state == .idle, !self.isStartingRecording else { return }
 
                 self.areaOverlayController.present(on: targetScreen, backdropImage: backdrop) { [weak self] outcome in
                     guard let self else { return }
@@ -170,7 +179,7 @@ public final class AppCoordinator: ObservableObject {
                         }
 
                     case .startRecording(let mode, let rect):
-                        self.startAreaRecording(mode: mode, screen: targetScreen, rect: rect)
+                        self.startRecording(mode: mode, screen: targetScreen, area: rect)
 
                     case .cancelled:
                         break
@@ -184,10 +193,50 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Live GIF / Video Recording Flow
 
-    private func startAreaRecording(mode: RecordingMode, screen: NSScreen, rect: CGRect) {
+    /// Finishes the active recording, or starts a video of the area drawn in the area tool,
+    /// or of the whole active screen when there is no drawn area.
+    public func toggleScreenRecording() {
+        let popoverWasShown = onDismissPopover?() ?? false
+
+        switch recordingEngine.state {
+        case .recording, .paused:
+            finishActiveRecording()
+            return
+        case .finalizing:
+            return
+        case .idle:
+            break
+        }
+
+        if areaOverlayController.isActive {
+            if areaOverlayController.recordSelection() { return }
+            areaOverlayController.dismiss()
+        }
+        startRecording(
+            mode: .video,
+            screen: .screenUnderMouse,
+            area: nil,
+            delay: popoverWasShown ? .milliseconds(90) : .zero
+        )
+    }
+
+    /// Records `area` of the screen, or all of it when `area` is `nil`.
+    private func startRecording(mode: RecordingMode, screen: NSScreen, area: CGRect?, delay: Duration = .zero) {
+        guard !isStartingRecording else { return }
+        isStartingRecording = true
+
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.isStartingRecording = false }
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            let rect = area ?? CGRect(origin: .zero, size: screen.frame.size)
             do {
+                if area == nil {
+                    // Shown first so our app is listed, and thus excluded, when the engine builds its filter.
+                    await self.fullScreenIndicator.show(on: screen)
+                }
                 try await self.recordingEngine.startRecording(
                     mode: mode,
                     screen: screen,
@@ -196,6 +245,7 @@ public final class AppCoordinator: ObservableObject {
                 )
                 self.isRecording = true
                 self.onRecordingStateChanged?(true)
+                guard area != nil else { return }
 
                 self.recordingOverlayController.show(
                     mode: mode,
@@ -216,6 +266,7 @@ public final class AppCoordinator: ObservableObject {
                 self.isRecording = false
                 self.onRecordingStateChanged?(false)
                 self.recordingOverlayController.dismiss()
+                self.fullScreenIndicator.dismiss()
                 self.handleCaptureError(error)
             }
         }
@@ -230,6 +281,7 @@ public final class AppCoordinator: ObservableObject {
         }
 
         recordingOverlayController.dismiss()
+        fullScreenIndicator.dismiss()
         isRecording = false
         onRecordingStateChanged?(false)
 
@@ -262,6 +314,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func cancelActiveRecording() {
         recordingOverlayController.dismiss()
+        fullScreenIndicator.dismiss()
         isRecording = false
         onRecordingStateChanged?(false)
 

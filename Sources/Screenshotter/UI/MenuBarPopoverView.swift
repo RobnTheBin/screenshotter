@@ -103,6 +103,15 @@ public struct MenuBarPopoverView: View {
                 }
             }
 
+            CaptureActionTile(
+                title: coordinator.isRecording ? "Finish Recording" : "Record Full Screen",
+                subtitle: settingsStore.data.recordingShortcut.displayString,
+                symbol: coordinator.isRecording ? "stop.circle.fill" : "record.circle",
+                tint: .red
+            ) {
+                coordinator.toggleScreenRecording()
+            }
+
             // Inline shortcut guide
             HStack(spacing: 6) {
                 Image(systemName: "sparkles")

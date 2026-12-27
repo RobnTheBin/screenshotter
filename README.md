@@ -10,7 +10,7 @@ A fast, native macOS app for screenshots, annotations, GIFs and screen recording
 
 - **Full-screen & area capture** — `⌃⇧3` / `⌃⇧4`, with window and UI element picking (`Space`)
 - **Built-in annotation** — arrows, shapes, text, highlighter, blur, numbered steps
-- **GIF & MP4 recording** — press `G` or `V` inside the area tool
+- **GIF & MP4 recording** — press `G` or `V` inside the area tool, or `⌃⇧5` to record the whole screen right away
 - **Floating previews** — copy, reveal, pin or drag captures straight from the corner of your screen
 - **Tidy storage** — captures saved into monthly folders (default `~/Pictures/Screenshotter`)
 
@@ -28,6 +28,7 @@ A fast, native macOS app for screenshots, annotations, GIFs and screen recording
 | --- | --- |
 | `⌃⇧3` | Capture full screen |
 | `⌃⇧4` | Capture area |
+| `⌃⇧5` | Record full screen, or the area drawn in the area tool (press again to finish) |
 | `Space` | Pick a window / UI element (hold `⌥` for whole window) |
 | `A` `F` `R` `C` `L` | Arrow, freehand, rectangle, circle, line |
 | `T` `H` `B` `N` | Text, highlighter, blur, numbered step |

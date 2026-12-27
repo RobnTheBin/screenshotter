@@ -27,6 +27,12 @@ public struct HotkeyCombo: Codable, Equatable, Hashable, Sendable {
         modifiers: controlMask | shiftMask
     )
 
+    /// Default screen recording start / finish shortcut: Control + Shift + 5
+    public static let defaultRecording = HotkeyCombo(
+        keyCode: 23, // kVK_ANSI_5
+        modifiers: controlMask | shiftMask
+    )
+
     public var displayString: String {
         var result = ""
         if modifiers & Self.controlMask != 0 { result += "⌃" }

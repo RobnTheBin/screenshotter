@@ -173,6 +173,14 @@ public struct SettingsView: View {
                     shortcut: $settingsStore.data.areaShortcut,
                     defaultShortcut: .defaultArea
                 )
+                ShortcutRecorderView(
+                    title: "Record Full Screen / Finish Recording",
+                    shortcut: $settingsStore.data.recordingShortcut,
+                    defaultShortcut: .defaultRecording
+                )
+                Text("With an area drawn in the area tool, the recording shortcut records just that area.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
                 Text("Click any shortcut pill and press a key combination with at least one modifier key.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
