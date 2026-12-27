@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
@@ -6,6 +7,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var coordinator: AppCoordinator?
+    private var updateDot: NSView?
+    private var updateObserver: AnyCancellable?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -25,6 +28,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.onRecordingStateChanged = { [weak self] recording in
             self?.updateStatusIcon(isRecording: recording)
         }
+
+        updateObserver = coordinator.updater.$availableVersion.sink { [weak self] version in
+            self?.updateDot?.isHidden = version == nil
+            self?.statusItem?.button?.toolTip = version.map { "Screenshotter – version \($0) available" } ?? "Screenshotter"
+        }
+        coordinator.updater.start()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
@@ -41,8 +50,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(handleStatusBarClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.toolTip = "Screenshotter"
+            addUpdateDot(to: button)
         }
         self.statusItem = item
+    }
+
+    private func addUpdateDot(to button: NSStatusBarButton) {
+        let size: CGFloat = 6
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        dot.layer?.cornerRadius = size / 2
+        dot.isHidden = true
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        button.addSubview(dot)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: size),
+            dot.heightAnchor.constraint(equalToConstant: size),
+            dot.centerXAnchor.constraint(equalTo: button.centerXAnchor, constant: 8),
+            dot.centerYAnchor.constraint(equalTo: button.centerYAnchor, constant: -6)
+        ])
+        updateDot = dot
     }
 
     private func setupPopover(coordinator: AppCoordinator) {
@@ -52,7 +80,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(
             rootView: MenuBarPopoverView(
                 coordinator: coordinator,
-                settingsStore: coordinator.settingsStore
+                settingsStore: coordinator.settingsStore,
+                updater: coordinator.updater
             )
         )
         self.popover = popover
@@ -144,6 +173,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        if coordinator.updater.isEnabled {
+            let updateItem = NSMenuItem(
+                title: coordinator.updater.availableVersion.map { "Update to \($0)…" } ?? "Check for Updates…",
+                action: #selector(menuCheckForUpdates),
+                keyEquivalent: ""
+            )
+            updateItem.target = self
+            menu.addItem(updateItem)
+        }
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -177,6 +216,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuOpenSettings() {
         coordinator?.openSettings()
+    }
+
+    @objc private func menuCheckForUpdates() {
+        coordinator?.checkForUpdates()
     }
 
     @objc private func menuQuit() {

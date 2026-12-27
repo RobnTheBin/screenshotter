@@ -5,10 +5,12 @@ import ScreenshotterCore
 public struct MenuBarPopoverView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject var updater: AppUpdater
 
-    public init(coordinator: AppCoordinator, settingsStore: SettingsStore) {
+    public init(coordinator: AppCoordinator, settingsStore: SettingsStore, updater: AppUpdater) {
         self.coordinator = coordinator
         self.settingsStore = settingsStore
+        self.updater = updater
     }
 
     public var body: some View {
@@ -66,6 +68,22 @@ public struct MenuBarPopoverView: View {
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if let version = updater.availableVersion {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("Version \(version) is available")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Button("Update…") {
+                        coordinator.checkForUpdates()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if coordinator.activeBackgroundExports > 0 {

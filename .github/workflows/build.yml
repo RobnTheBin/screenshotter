@@ -15,6 +15,8 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # release notes list the commits since the previous tag
 
       - name: Show toolchain
         run: |
@@ -34,16 +36,51 @@ jobs:
       - name: Run tests
         run: swift test
 
+      # A fixed certificate keeps the app's identity, and so its Screen Recording permission,
+      # the same across updates. Pull requests from forks have no secrets and are signed ad hoc.
+      - name: Import signing certificate
+        env:
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if [[ -z "$SIGNING_CERT_P12" ]]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Releases need the SIGNING_CERT_P12 secret"
+              exit 1
+            fi
+            echo "CODESIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          printf '%s' "$SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$SIGNING_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN" | sed -En 's/^ *1\) ([0-9A-F]{40}) .*/\1/p' | head -n 1)"
+          [[ -n "$IDENTITY" ]] || { echo "::error::No signing identity found in SIGNING_CERT_P12"; exit 1; }
+          echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       - name: Build universal app
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
           ARCHS: arm64 x86_64
-          CODESIGN_IDENTITY: "-"
+          ENABLE_UPDATES: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: ./scripts/build_app.sh release
 
       - name: Package DMG & zip
         run: ./scripts/package_release.sh "${{ steps.version.outputs.version }}"
+
+      - name: Create update feed
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: ./scripts/make_appcast.sh "${{ steps.version.outputs.version }}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -64,5 +101,7 @@ jobs:
             2. The app isn't notarized yet, so on first launch macOS will block it. Open **System Settings → Privacy & Security** and click **Open Anyway**
                (or run `xattr -dr com.apple.quarantine /Applications/Screenshotter.app`).
             3. Grant **Screen Recording** permission when prompted.
+
+            Already on 1.1.0 or later? The app offers this update by itself.
 
             Requires macOS 14 or later. Universal build (Apple Silicon + Intel).

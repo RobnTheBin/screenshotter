@@ -16,6 +16,7 @@ public final class AppCoordinator: ObservableObject {
     public let recordingOverlayController: RecordingOverlayController
     public let fullScreenIndicator: FullScreenRecordingIndicator
     public let thumbnailManager: ThumbnailStackManager
+    public let updater = AppUpdater()
 
     @Published public private(set) var recentCaptures: [CaptureItem] = []
     @Published public private(set) var hasScreenPermission: Bool = false
@@ -49,6 +50,14 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func configureBindings() {
+        updater.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isRecording
+                || self.isStartingRecording
+                || self.activeBackgroundExports > 0
+                || self.areaOverlayController.isActive
+        }
+
         settingsStore.onSettingsChanged = { [weak self] newData in
             guard let self else { return }
             self.hotkeyManager.updateShortcuts(
@@ -397,6 +406,11 @@ public final class AppCoordinator: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    public func checkForUpdates() {
+        _ = onDismissPopover?()
+        updater.checkForUpdates()
+    }
+
     public func clearRecentList() {
         recentCaptures.removeAll()
     }
@@ -413,6 +427,7 @@ public final class AppCoordinator: ObservableObject {
 
         let settingsView = SettingsView(
             settingsStore: settingsStore,
+            updater: updater,
             hasScreenPermission: { [weak self] in
                 self?.captureService.hasScreenRecordingPermission() ?? false
             },

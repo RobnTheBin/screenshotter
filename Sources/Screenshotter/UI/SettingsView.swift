@@ -27,6 +27,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 
 public struct SettingsView: View {
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject var updater: AppUpdater
     let hasScreenPermission: () -> Bool
     let onRequestPermission: () -> Void
     let onOpenSaveFolder: () -> Void
@@ -35,11 +36,13 @@ public struct SettingsView: View {
 
     public init(
         settingsStore: SettingsStore,
+        updater: AppUpdater,
         hasScreenPermission: @escaping () -> Bool,
         onRequestPermission: @escaping () -> Void,
         onOpenSaveFolder: @escaping () -> Void
     ) {
         self.settingsStore = settingsStore
+        self.updater = updater
         self.hasScreenPermission = hasScreenPermission
         self.onRequestPermission = onRequestPermission
         self.onOpenSaveFolder = onOpenSaveFolder
@@ -142,6 +145,25 @@ public struct SettingsView: View {
                         Button("Open System Settings") {
                             onRequestPermission()
                         }
+                    }
+                }
+            }
+
+            Section("Updates") {
+                if updater.isEnabled {
+                    Toggle("Automatically check for updates", isOn: $updater.checksAutomatically)
+                }
+                HStack {
+                    Text("Version \(updater.currentVersion)")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if updater.isEnabled {
+                        Button("Check for Updates…") {
+                            updater.checkForUpdates()
+                        }
+                    } else {
+                        Text("Updates are off in development builds")
+                            .foregroundStyle(.secondary)
                     }
                 }
             }

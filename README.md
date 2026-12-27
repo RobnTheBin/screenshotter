@@ -12,6 +12,7 @@ A fast, native macOS app for screenshots, annotations, GIFs and screen recording
 - **Built-in annotation** — arrows, shapes, text, highlighter, blur, numbered steps
 - **GIF & MP4 recording** — press `G` or `V` inside the area tool, or `⌃⇧5` to record the whole screen right away
 - **Floating previews** — copy, reveal, pin or drag captures straight from the corner of your screen
+- **Automatic updates** — new releases are offered in the app, or use *Check for Updates…* in the menu
 - **Tidy storage** — captures saved into monthly folders (default `~/Pictures/Screenshotter`)
 
 ## Install
@@ -48,4 +49,6 @@ open build/Screenshotter.app
 
 Run tests with `swift test` (with only Command Line Tools installed, add `-Xswiftc -load-resolved-plugin -Xswiftc '/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib##TestingMacros'`).
 
-To publish a release, push a tag like `v1.0.0` — GitHub Actions builds the universal DMG and attaches it to the release.
+To publish a release, push a tag like `v1.0.0` — GitHub Actions builds the universal DMG, attaches it to the release and publishes the update feed (`appcast.xml`) that installed copies check. Commit subjects since the previous tag become the release notes shown in the app.
+
+Releases need three repository secrets: `SPARKLE_PRIVATE_KEY` (signs updates), `SIGNING_CERT_P12` (base64) and `SIGNING_CERT_PASSWORD` (code signing certificate). Keep backups: installed copies only accept updates signed with the same `SPARKLE_PRIVATE_KEY`.

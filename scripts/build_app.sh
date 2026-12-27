@@ -15,9 +15,18 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 #   BUILD_NUMBER  - CFBundleVersion (default 1)
 #   ARCHS         - space-separated architectures, e.g. "arm64 x86_64" for a
 #                   universal binary (default: host architecture only)
+#   ENABLE_UPDATES - 1 lets the app update itself from GitHub releases (default 0,
+#                    so development builds aren't replaced by a release)
+#   CODESIGN_IDENTITY - signing identity, "-" for ad hoc (default: see end of script)
 APP_VERSION="${APP_VERSION:-1.0.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 ARCHS="${ARCHS:-}"
+ENABLE_UPDATES="${ENABLE_UPDATES:-0}"
+
+UPDATE_FEED_URL="https://github.com/RobnTheBin/screenshotter/releases/latest/download/appcast.xml"
+# Public half of the key that signs updates (SPARKLE_PRIVATE_KEY in CI). Installed copies reject
+# updates signed with any other key, so don't change it.
+UPDATE_PUBLIC_KEY="pvfJH6PY8QBixKIGsgn1I0ZISQllW+J3fiMlMOXE7ec="
 
 echo "Building ${APP_NAME} ${APP_VERSION} (${CONFIG})..."
 cd "$ROOT_DIR"
@@ -33,6 +42,9 @@ if [[ "$(printf '27.3\n%s\n' "$SDK_VERSION" | sort -V | head -n 1)" == "27.3" ]]
 else
   echo "macOS SDK ${SDK_VERSION} < 27.3: building without the Dynamic Island indicator"
 fi
+
+# Fetch Sparkle without SwiftPM's keychain lookup, which can hang on a password prompt.
+swift package --disable-keychain resolve
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
@@ -66,6 +78,24 @@ else
   lipo -info "$MACOS_DIR/${APP_NAME}"
 fi
 chmod +x "$MACOS_DIR/${APP_NAME}"
+
+SPARKLE_FRAMEWORK="$CONTENTS_DIR/Frameworks/Sparkle.framework"
+mkdir -p "$CONTENTS_DIR/Frameworks"
+ditto "$ROOT_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$SPARKLE_FRAMEWORK"
+# Only sandboxed apps need the XPC services; headers are build-time only.
+for ITEM in XPCServices Headers PrivateHeaders Modules; do
+  rm -rf "${SPARKLE_FRAMEWORK:?}/$ITEM" "${SPARKLE_FRAMEWORK:?}/Versions/B/$ITEM"
+done
+
+UPDATE_PLIST_KEYS=""
+if [[ "$ENABLE_UPDATES" == 1 ]]; then
+  UPDATE_PLIST_KEYS="    <key>SUFeedURL</key>
+    <string>${UPDATE_FEED_URL}</string>
+    <key>SUPublicEDKey</key>
+    <string>${UPDATE_PUBLIC_KEY}</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>"
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -102,6 +132,7 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Screenshotter needs Screen Recording access to capture screenshots, GIFs, and videos.</string>
+${UPDATE_PLIST_KEYS}
 </dict>
 </plist>
 EOF
@@ -250,6 +281,9 @@ sign_app() {
   if [[ -d "$WIDGET_BUNDLE" ]]; then
     codesign --force "$@" --entitlements "$ROOT_DIR/scripts/widget.entitlements" "$WIDGET_BUNDLE"
   fi
+  codesign --force "$@" "$SPARKLE_FRAMEWORK/Versions/B/Autoupdate"
+  codesign --force "$@" "$SPARKLE_FRAMEWORK/Versions/B/Updater.app"
+  codesign --force "$@" "$SPARKLE_FRAMEWORK"
   codesign --force "$@" "$APP_BUNDLE"
 }
 
