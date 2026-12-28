@@ -338,6 +338,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
     public var fullscreenShortcut: HotkeyCombo
     public var areaShortcut: HotkeyCombo
     public var recordingShortcut: HotkeyCombo
+    public var commentaryShortcut: HotkeyCombo
 
     public var showThumbnailOverlay: Bool
     public var thumbnailCorner: ThumbnailCorner
@@ -369,6 +370,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         fullscreenShortcut: HotkeyCombo,
         areaShortcut: HotkeyCombo,
         recordingShortcut: HotkeyCombo = .defaultRecording,
+        commentaryShortcut: HotkeyCombo = .defaultCommentary,
         showThumbnailOverlay: Bool,
         thumbnailCorner: ThumbnailCorner,
         thumbnailSize: ThumbnailSize,
@@ -396,6 +398,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         self.fullscreenShortcut = fullscreenShortcut
         self.areaShortcut = areaShortcut
         self.recordingShortcut = recordingShortcut
+        self.commentaryShortcut = commentaryShortcut
         self.showThumbnailOverlay = showThumbnailOverlay
         self.thumbnailCorner = thumbnailCorner
         self.thumbnailSize = thumbnailSize
@@ -427,6 +430,7 @@ public struct AppSettingsData: Codable, Equatable, Sendable {
         self.fullscreenShortcut = try container.decodeIfPresent(HotkeyCombo.self, forKey: .fullscreenShortcut) ?? defaults.fullscreenShortcut
         self.areaShortcut = try container.decodeIfPresent(HotkeyCombo.self, forKey: .areaShortcut) ?? defaults.areaShortcut
         self.recordingShortcut = try container.decodeIfPresent(HotkeyCombo.self, forKey: .recordingShortcut) ?? defaults.recordingShortcut
+        self.commentaryShortcut = try container.decodeIfPresent(HotkeyCombo.self, forKey: .commentaryShortcut) ?? defaults.commentaryShortcut
         self.showThumbnailOverlay = try container.decodeIfPresent(Bool.self, forKey: .showThumbnailOverlay) ?? defaults.showThumbnailOverlay
         self.thumbnailCorner = try container.decodeIfPresent(ThumbnailCorner.self, forKey: .thumbnailCorner) ?? defaults.thumbnailCorner
         self.thumbnailSize = try container.decodeIfPresent(ThumbnailSize.self, forKey: .thumbnailSize) ?? defaults.thumbnailSize

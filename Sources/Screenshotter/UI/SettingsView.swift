@@ -200,6 +200,11 @@ public struct SettingsView: View {
                     shortcut: $settingsStore.data.recordingShortcut,
                     defaultShortcut: .defaultRecording
                 )
+                ShortcutRecorderView(
+                    title: "Record Full Screen with Commentary",
+                    shortcut: $settingsStore.data.commentaryShortcut,
+                    defaultShortcut: .defaultCommentary
+                )
                 Text("With an area drawn in the area tool, the recording shortcut records just that area.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)

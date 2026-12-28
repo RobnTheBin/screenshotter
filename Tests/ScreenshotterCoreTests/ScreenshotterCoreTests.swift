@@ -563,6 +563,8 @@ struct ScreenshotterCoreTests {
         #expect(decoded.videoScale == .balanced15x)
         #expect(decoded.recordingShortcut == .defaultRecording)
         #expect(HotkeyCombo.defaultRecording.displayString == "⌃⇧5")
+        #expect(decoded.commentaryShortcut == .defaultCommentary)
+        #expect(HotkeyCombo.defaultCommentary.displayString == "⌃⇧6")
 
         // CaptureItem displayBadgeLabel distinguishes animated HEIC from GIF
         let heicItem = CaptureItem(

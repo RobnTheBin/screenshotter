@@ -130,6 +130,8 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Screenshotter records your microphone when you record the screen with commentary.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Screenshotter needs Screen Recording access to capture screenshots, GIFs, and videos.</string>
 ${UPDATE_PLIST_KEYS}

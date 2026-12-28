@@ -157,6 +157,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         recordItem.target = self
         menu.addItem(recordItem)
 
+        if !coordinator.isRecording {
+            let commentaryItem = NSMenuItem(
+                title: "Record Full Screen with Commentary (\(coordinator.settingsStore.data.commentaryShortcut.displayString))",
+                action: #selector(menuToggleCommentaryRecording),
+                keyEquivalent: ""
+            )
+            commentaryItem.target = self
+            menu.addItem(commentaryItem)
+        }
+
         menu.addItem(.separator())
 
         let folderItem = NSMenuItem(
@@ -210,6 +220,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuToggleRecording() {
         coordinator?.toggleScreenRecording()
+    }
+
+    @objc private func menuToggleCommentaryRecording() {
+        coordinator?.toggleCommentaryRecording()
     }
 
     @objc private func menuOpenFolder() {

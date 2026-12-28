@@ -6,6 +6,7 @@ public enum HotkeyAction: UInt32, Sendable {
     case fullscreenCapture = 1
     case areaCapture = 2
     case screenRecording = 3
+    case commentaryRecording = 4
 }
 
 @MainActor
@@ -26,18 +27,25 @@ public final class GlobalHotkeyManager {
         fullscreen: HotkeyCombo,
         area: HotkeyCombo,
         recording: HotkeyCombo,
+        commentary: HotkeyCombo,
         onTrigger: @escaping (HotkeyAction) -> Void
     ) {
         self.onTrigger = onTrigger
         installHandlerIfNeeded()
-        updateShortcuts(fullscreen: fullscreen, area: area, recording: recording)
+        updateShortcuts(fullscreen: fullscreen, area: area, recording: recording, commentary: commentary)
     }
 
-    public func updateShortcuts(fullscreen: HotkeyCombo, area: HotkeyCombo, recording: HotkeyCombo) {
+    public func updateShortcuts(
+        fullscreen: HotkeyCombo,
+        area: HotkeyCombo,
+        recording: HotkeyCombo,
+        commentary: HotkeyCombo
+    ) {
         unregisterAll()
         register(combo: fullscreen, action: .fullscreenCapture)
         register(combo: area, action: .areaCapture)
         register(combo: recording, action: .screenRecording)
+        register(combo: commentary, action: .commentaryRecording)
     }
 
     public func stop() {

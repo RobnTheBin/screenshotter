@@ -11,6 +11,7 @@ A fast, native macOS app for screenshots, annotations, GIFs and screen recording
 - **Full-screen & area capture** — `⌃⇧3` / `⌃⇧4`, with window and UI element picking (`Space`)
 - **Built-in annotation** — arrows, shapes, text, highlighter, blur, numbered steps
 - **GIF & MP4 recording** — press `G` or `V` inside the area tool, or `⌃⇧5` to record the whole screen right away
+- **Recording with commentary** — `⌃⇧6` records the whole screen with your microphone and the sound playing on your Mac
 - **Floating previews** — copy, reveal, pin or drag captures straight from the corner of your screen
 - **Automatic updates** — new releases are offered in the app, or use *Check for Updates…* in the menu
 - **Tidy storage** — captures saved into monthly folders (default `~/Pictures/Screenshotter`)
@@ -20,7 +21,7 @@ A fast, native macOS app for screenshots, annotations, GIFs and screen recording
 1. Download the `.dmg` from [Releases](https://github.com/RobnTheBin/screenshotter/releases/latest) and drag **Screenshotter** into Applications.
 2. The app isn't notarized yet, so the first launch is blocked. Go to **System Settings → Privacy & Security** and click **Open Anyway**
    (or run `xattr -dr com.apple.quarantine /Applications/Screenshotter.app`).
-3. Grant **Screen Recording** permission when asked.
+3. Grant **Screen Recording** permission when asked (and **Microphone**, the first time you record with commentary).
 
 <details>
 <summary><b>Keyboard shortcuts</b></summary>
@@ -30,6 +31,7 @@ A fast, native macOS app for screenshots, annotations, GIFs and screen recording
 | `⌃⇧3` | Capture full screen |
 | `⌃⇧4` | Capture area |
 | `⌃⇧5` | Record full screen, or the area drawn in the area tool (press again to finish) |
+| `⌃⇧6` | Record full screen with commentary: microphone + system sound (press again to finish) |
 | `Space` | Pick a window / UI element (hold `⌥` for whole window) |
 | `A` `F` `R` `C` `L` | Arrow, freehand, rectangle, circle, line |
 | `T` `H` `B` `N` | Text, highlighter, blur, numbered step |

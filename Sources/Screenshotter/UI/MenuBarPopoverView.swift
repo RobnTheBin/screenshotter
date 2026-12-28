@@ -130,6 +130,18 @@ public struct MenuBarPopoverView: View {
                 coordinator.toggleScreenRecording()
             }
 
+            if !coordinator.isRecording {
+                CaptureActionTile(
+                    title: "Record Full Screen with Commentary",
+                    subtitle: settingsStore.data.commentaryShortcut.displayString,
+                    symbol: "mic.circle",
+                    tint: .red
+                ) {
+                    coordinator.toggleCommentaryRecording()
+                }
+                .help("Records your microphone and the sound playing on this Mac")
+            }
+
             // Inline shortcut guide
             HStack(spacing: 6) {
                 Image(systemName: "sparkles")

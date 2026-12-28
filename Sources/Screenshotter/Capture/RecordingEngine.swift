@@ -75,6 +75,7 @@ fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStrea
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private let audioTrack: CommentaryAudioTrack?
     private var writerStarted: Bool = false
     private var sessionStartPTS: CMTime?
     private var lastWrittenPTS: CMTime?
@@ -97,7 +98,8 @@ fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStrea
         gifMaxWidth: Int,
         assetWriter: AVAssetWriter? = nil,
         videoInput: AVAssetWriterInput? = nil,
-        pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor? = nil
+        pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor? = nil,
+        audioTrack: CommentaryAudioTrack? = nil
     ) {
         self.mode = mode
         self.targetPixelWidth = targetPixelWidth
@@ -105,6 +107,7 @@ fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStrea
         self.assetWriter = assetWriter
         self.videoInput = videoInput
         self.pixelBufferAdaptor = pixelBufferAdaptor
+        self.audioTrack = audioTrack
         self.gifTargetFrameInterval = 1.0 / Double(max(1, gifFPS))
         self.gifMaxWidth = gifMaxWidth
         super.init()
@@ -175,13 +178,14 @@ fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStrea
         }
 
         if writer.status == .writing {
+            input.markAsFinished()
+            await audioTrack?.finish()
             if let lastPTS = snapshot.lastPTS {
                 let minEnd = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 30))
                 let targetEnd = CMTime(seconds: max(0.1, finalDuration), preferredTimescale: 600)
                 let endPTS = CMTimeMaximum(minEnd, targetEnd)
                 writer.endSession(atSourceTime: endPTS)
             }
-            input.markAsFinished()
             await withCheckedContinuation { continuation in
                 writer.finishWriting {
                     continuation.resume()
@@ -202,6 +206,10 @@ fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStrea
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            handleAudioSample(sampleBuffer, from: .system, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            return
+        }
         guard type == .screen else { return }
         guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
@@ -221,6 +229,25 @@ fileprivate final class StreamSampleProcessor: NSObject, SCStreamOutput, SCStrea
         case .gif:
             handleGifSample(sampleBuffer)
         }
+    }
+
+    /// Must be called on the sample queue. `hostTime` is on the same clock as the screen frames.
+    func handleAudioSample(_ sampleBuffer: CMSampleBuffer, from source: CommentaryAudioTrack.Source, at hostTime: CMTime) {
+        guard let audioTrack, hostTime.isNumeric, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+
+        lock.lock()
+        // The first video frame starts the timeline, and the first one after a pause resumes it.
+        // Audio still arriving while finalizing is kept: it was heard before the recording ended.
+        guard !isCancelled, !isPaused, pauseStartPTS == nil,
+              let start = sessionStartPTS, let writer = assetWriter else {
+            lock.unlock()
+            return
+        }
+        let time = CMTimeSubtract(CMTimeSubtract(hostTime, start), totalPausedDuration)
+        lock.unlock()
+
+        guard writer.status == .writing else { return }
+        audioTrack.append(sampleBuffer, from: source, at: time)
     }
 
     private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
@@ -384,6 +411,7 @@ public final class PendingRecordingExport: @unchecked Sendable {
     private let mode: RecordingMode
     private let outputURL: URL
     private let stream: SCStream?
+    private let microphone: MicrophoneCapture?
     private let sampleQueue: DispatchQueue
     private let processor: StreamSampleProcessor
     private let finalDuration: Double
@@ -397,6 +425,7 @@ public final class PendingRecordingExport: @unchecked Sendable {
         mode: RecordingMode,
         outputURL: URL,
         stream: SCStream?,
+        microphone: MicrophoneCapture?,
         sampleQueue: DispatchQueue,
         processor: StreamSampleProcessor,
         finalDuration: Double,
@@ -409,6 +438,7 @@ public final class PendingRecordingExport: @unchecked Sendable {
         self.mode = mode
         self.outputURL = outputURL
         self.stream = stream
+        self.microphone = microphone
         self.sampleQueue = sampleQueue
         self.processor = processor
         self.finalDuration = finalDuration
@@ -423,6 +453,7 @@ public final class PendingRecordingExport: @unchecked Sendable {
         if let stream {
             try? await stream.stopCapture()
         }
+        await microphone?.stop()
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             sampleQueue.async {
@@ -488,6 +519,7 @@ public final class RecordingEngine: ObservableObject {
     private var activeAnimatedFormat: AnimatedFormat = .gif
 
     private var stream: SCStream?
+    private var microphone: MicrophoneCapture?
     private var processor: StreamSampleProcessor?
     private var outputURL: URL?
     private var activeMode: RecordingMode?
@@ -506,10 +538,12 @@ public final class RecordingEngine: ObservableObject {
         self.storageManager = storageManager
     }
 
+    /// `withCommentary` adds a sound track with system audio and the microphone; it only applies to videos.
     public func startRecording(
         mode: RecordingMode,
         screen: NSScreen,
         selectionRect: CGRect,
+        withCommentary: Bool = false,
         settings: AppSettingsData
     ) async throws {
         guard state == .idle else {
@@ -542,7 +576,13 @@ public final class RecordingEngine: ObservableObject {
         let streamConfig = SCStreamConfiguration()
         streamConfig.sourceRect = clampedRect
         streamConfig.showsCursor = settings.showCursorInRecordings
-        streamConfig.capturesAudio = false
+        let recordsAudio = withCommentary && mode == .video
+        streamConfig.capturesAudio = recordsAudio
+        if recordsAudio {
+            streamConfig.sampleRate = AudioTimelineMixer.sampleRate
+            streamConfig.channelCount = AudioTimelineMixer.channelCount
+            streamConfig.excludesCurrentProcessAudio = true
+        }
         streamConfig.scalesToFit = true
         streamConfig.queueDepth = 5
 
@@ -630,6 +670,14 @@ public final class RecordingEngine: ObservableObject {
             }
             writer.add(input)
 
+            let audioTrack = recordsAudio ? CommentaryAudioTrack() : nil
+            if let audioTrack {
+                guard writer.canAdd(audioTrack.input) else {
+                    throw RecordingError.writerSetupFailed("Cannot attach audio input.")
+                }
+                writer.add(audioTrack.input)
+            }
+
             let sourcePixelAttributes: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                 kCVPixelBufferWidthKey as String: evenWidthPx,
@@ -648,7 +696,8 @@ public final class RecordingEngine: ObservableObject {
                 gifMaxWidth: settings.gifMaxWidth,
                 assetWriter: writer,
                 videoInput: input,
-                pixelBufferAdaptor: adaptor
+                pixelBufferAdaptor: adaptor,
+                audioTrack: audioTrack
             )
 
         case .gif:
@@ -679,9 +728,26 @@ public final class RecordingEngine: ObservableObject {
 
         let scStream = SCStream(filter: filter, configuration: streamConfig, delegate: processor)
         try scStream.addStreamOutput(processor, type: .screen, sampleHandlerQueue: sampleQueue)
-        try await scStream.startCapture()
+
+        var microphone: MicrophoneCapture?
+        if recordsAudio {
+            try scStream.addStreamOutput(processor, type: .audio, sampleHandlerQueue: sampleQueue)
+            // Started first, so speech isn't missing from the beginning of the video.
+            let capture = try MicrophoneCapture(sampleQueue: sampleQueue) { [processor] sampleBuffer, hostTime in
+                processor.handleAudioSample(sampleBuffer, from: .microphone, at: hostTime)
+            }
+            try await capture.start()
+            microphone = capture
+        }
+        do {
+            try await scStream.startCapture()
+        } catch {
+            await microphone?.stop()
+            throw error
+        }
 
         self.stream = scStream
+        self.microphone = microphone
         self.activeSampleQueue = sampleQueue
         self.activeGifQuality = settings.gifQuality
         self.activeAnimatedFormat = settings.animatedFormat
@@ -738,6 +804,7 @@ public final class RecordingEngine: ObservableObject {
             mode: mode,
             outputURL: outputURL,
             stream: stream,
+            microphone: microphone,
             sampleQueue: sampleQueue,
             processor: processor,
             finalDuration: finalDuration,
@@ -761,6 +828,7 @@ public final class RecordingEngine: ObservableObject {
         processor?.beginFinalizing()
 
         let streamToStop = stream
+        let microphoneToStop = microphone
         let queueToDrain = activeSampleQueue
         let procToCancel = processor
         let urlToDelete = outputURL
@@ -775,6 +843,7 @@ public final class RecordingEngine: ObservableObject {
             if let streamToStop {
                 try? await streamToStop.stopCapture()
             }
+            await microphoneToStop?.stop()
             if let queueToDrain {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     queueToDrain.async {
@@ -795,6 +864,7 @@ public final class RecordingEngine: ObservableObject {
 
     private func cleanupSession() {
         stream = nil
+        microphone = nil
         activeSampleQueue = nil
         activeGifQuality = .balanced
         activeAnimatedFormat = .gif

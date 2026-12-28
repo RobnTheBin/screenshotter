@@ -63,7 +63,8 @@ public final class AppCoordinator: ObservableObject {
             self.hotkeyManager.updateShortcuts(
                 fullscreen: newData.fullscreenShortcut,
                 area: newData.areaShortcut,
-                recording: newData.recordingShortcut
+                recording: newData.recordingShortcut,
+                commentary: newData.commentaryShortcut
             )
             self.thumbnailManager.relayoutForSettingsChange()
         }
@@ -79,7 +80,8 @@ public final class AppCoordinator: ObservableObject {
         hotkeyManager.start(
             fullscreen: settingsStore.data.fullscreenShortcut,
             area: settingsStore.data.areaShortcut,
-            recording: settingsStore.data.recordingShortcut
+            recording: settingsStore.data.recordingShortcut,
+            commentary: settingsStore.data.commentaryShortcut
         ) { [weak self] action in
             switch action {
             case .fullscreenCapture:
@@ -88,6 +90,8 @@ public final class AppCoordinator: ObservableObject {
                 self?.triggerAreaCapture()
             case .screenRecording:
                 self?.toggleScreenRecording()
+            case .commentaryRecording:
+                self?.toggleCommentaryRecording()
             }
         }
     }
@@ -205,6 +209,15 @@ public final class AppCoordinator: ObservableObject {
     /// Finishes the active recording, or starts a video of the area drawn in the area tool,
     /// or of the whole active screen when there is no drawn area.
     public func toggleScreenRecording() {
+        toggleRecording(withCommentary: false)
+    }
+
+    /// Finishes the active recording, or records the whole active screen with system sound and the microphone.
+    public func toggleCommentaryRecording() {
+        toggleRecording(withCommentary: true)
+    }
+
+    private func toggleRecording(withCommentary: Bool) {
         let popoverWasShown = onDismissPopover?() ?? false
 
         switch recordingEngine.state {
@@ -218,19 +231,26 @@ public final class AppCoordinator: ObservableObject {
         }
 
         if areaOverlayController.isActive {
-            if areaOverlayController.recordSelection() { return }
+            if !withCommentary, areaOverlayController.recordSelection() { return }
             areaOverlayController.dismiss()
         }
         startRecording(
             mode: .video,
             screen: .screenUnderMouse,
             area: nil,
+            withCommentary: withCommentary,
             delay: popoverWasShown ? .milliseconds(90) : .zero
         )
     }
 
     /// Records `area` of the screen, or all of it when `area` is `nil`.
-    private func startRecording(mode: RecordingMode, screen: NSScreen, area: CGRect?, delay: Duration = .zero) {
+    private func startRecording(
+        mode: RecordingMode,
+        screen: NSScreen,
+        area: CGRect?,
+        withCommentary: Bool = false,
+        delay: Duration = .zero
+    ) {
         guard !isStartingRecording else { return }
         isStartingRecording = true
 
@@ -242,6 +262,9 @@ public final class AppCoordinator: ObservableObject {
             }
             let rect = area ?? CGRect(origin: .zero, size: screen.frame.size)
             do {
+                if withCommentary {
+                    try await MicrophoneCapture.ensureAvailable()
+                }
                 if area == nil {
                     // Shown first so our app is listed, and thus excluded, when the engine builds its filter.
                     await self.fullScreenIndicator.show(on: screen)
@@ -250,6 +273,7 @@ public final class AppCoordinator: ObservableObject {
                     mode: mode,
                     screen: screen,
                     selectionRect: rect,
+                    withCommentary: withCommentary,
                     settings: self.settingsStore.data
                 )
                 self.isRecording = true
@@ -480,6 +504,14 @@ public final class AppCoordinator: ObservableObject {
             NSApp.activate(ignoringOtherApps: true)
             if alert.runModal() == .alertFirstButtonReturn {
                 requestScreenPermissionAndOpenSettings()
+            }
+        } else if case MicrophoneError.permissionDenied = error {
+            alert.addButton(withTitle: "Open System Settings")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn,
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                NSWorkspace.shared.open(url)
             }
         } else {
             alert.addButton(withTitle: "OK")

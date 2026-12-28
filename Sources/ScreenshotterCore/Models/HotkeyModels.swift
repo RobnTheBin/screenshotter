@@ -33,6 +33,12 @@ public struct HotkeyCombo: Codable, Equatable, Hashable, Sendable {
         modifiers: controlMask | shiftMask
     )
 
+    /// Default shortcut for recording the screen with commentary: Control + Shift + 6
+    public static let defaultCommentary = HotkeyCombo(
+        keyCode: 22, // kVK_ANSI_6
+        modifiers: controlMask | shiftMask
+    )
+
     public var displayString: String {
         var result = ""
         if modifiers & Self.controlMask != 0 { result += "⌃" }
